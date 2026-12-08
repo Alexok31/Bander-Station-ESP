@@ -17,6 +17,12 @@ uint16_t battery_protection_millivolts();
 BatteryShutdownReason battery_shutdown_reason();
 // Делитель с линии LED зарядки на chargingDetectPin: true, пока идёт активная зарядка.
 bool battery_is_charging();
+// Cached ADC telemetry only: no extra conversions or changes to charge filtering.
+struct ChargeDiagnostic {
+    uint16_t last_mv, peak_mv;
+    uint32_t reads, errors, high_reads;
+};
+ChargeDiagnostic battery_charge_diagnostic();
 
 // 0 веселий (≥batteryMoodCheerfulMinPct), 1 звичайний, 2 сумний (<batteryMoodNormalMinPct).
 uint8_t battery_eye_mood();

@@ -36,7 +36,7 @@ class WebUiTemplateTests(unittest.TestCase):
         self.assertEqual(set(forms), {'radio', 'wifi', 'behavior', 'display', 'ai', 'character'})
         self.assertEqual(forms['radio'], {'section', 'stations'})
         self.assertEqual(forms['ai'], {'section', 'ai_ws'})
-        self.assertEqual(forms['behavior'], {'section', 'motion_settings', 'wake_on_shake', 'shake_delta', 'calm_minutes'})
+        self.assertEqual(forms['behavior'], {'section', 'motion_settings', 'wake_on_shake', 'shake_delta', 'calm_minutes', 'habit_mode'})
         self.assertNotIn('sta_ssid', forms['display'])
         planner = [set(f) for f in self.doc.forms if 'section' not in f]
         self.assertEqual(planner, [{'minutes', 'text'}, {'time', 'text'}])

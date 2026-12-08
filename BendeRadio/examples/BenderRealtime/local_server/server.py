@@ -27,7 +27,7 @@ import urllib.request
 from contextlib import aclosing
 from http import HTTPStatus
 from pathlib import Path
-from time import perf_counter, sleep
+from time import perf_counter, sleep, strftime
 
 import httpx
 import numpy as np
@@ -51,7 +51,12 @@ except ImportError:
 import rvc_convert
 import stress_convert
 import voice_commands
+import device_commands
+from contextvars import ContextVar
+
+_command_executor = ContextVar("command_executor", default=None)
 import planner_intent
+import voice_diagnostics
 from personal_memory import PersonalMemory
 from event_reactions import EventReactions
 from character import validate_character, character_rules, validate_preview_question, DEFAULT_QUESTION
@@ -504,6 +509,7 @@ holos_voice = None
 
 
 def log(msg: str) -> None:
+    msg = f"[{strftime('%H:%M:%S')}] {msg}"
     try:
         print(msg, flush=True)
     except UnicodeEncodeError:
@@ -1560,25 +1566,29 @@ def _is_hallucination(text: str, avg_lp: float, rms: float) -> bool:
     return False
 
 
-def _asr_ok(
+def _asr_rejection_reason(
     text: str,
     avg_lp: float,
     no_speech: float,
     rms: float,
-) -> bool:
+) -> str:
     letters = sum(ch.isalpha() for ch in text)
     if letters < 4:
-        return False
+        return "too_few_letters: меньше 4 букв"
     if rms < ASR_MIN_RMS:
-        return False
+        return f"quiet: rms={rms:.0f} < {ASR_MIN_RMS}"
     if no_speech > ASR_MAX_NO_SPEECH:
-        return False
+        return f"no_speech: {no_speech:.2f} > {ASR_MAX_NO_SPEECH}"
     if _is_hallucination(text, avg_lp, rms):
-        return False
+        return "hallucination: фильтр фоновых/повторных фраз"
     letters = [ch for ch in text if ch.isalpha()]
     if letters and (sum(ch.isupper() for ch in letters) / len(letters)) >= 0.85:
-        return False
-    return True
+        return "uppercase: почти весь текст заглавными буквами"
+    return ""
+
+
+def _asr_ok(text: str, avg_lp: float, no_speech: float, rms: float) -> bool:
+    return not _asr_rejection_reason(text, avg_lp, no_speech, rms)
 
 
 def _asr_enhance(audio: np.ndarray, sr: int = IN_RATE) -> np.ndarray:
@@ -1634,7 +1644,8 @@ def _pcm_for_whisper(pcm16: bytes) -> np.ndarray:
     return _asr_enhance(audio, ASR_RATE)
 
 
-def _whisper_once(audio, language: str | None, *, use_vad: bool = True) -> tuple[str, str, float, float, float]:
+def _whisper_once(audio, language: str | None, *, use_vad: bool = True,
+                  verify_wake: bool = False) -> tuple[str, str, float, float, float]:
     kw = dict(
         language=language,
         beam_size=5,
@@ -1651,7 +1662,7 @@ def _whisper_once(audio, language: str | None, *, use_vad: bool = True) -> tuple
         compression_ratio_threshold=2.4,
         log_prob_threshold=-0.8,
         no_speech_threshold=0.6,
-        hotwords=ASR_HOTWORDS,
+        hotwords=None if verify_wake else ASR_HOTWORDS,
     )
     if use_vad:
         kw["vad_parameters"] = {
@@ -1659,7 +1670,8 @@ def _whisper_once(audio, language: str | None, *, use_vad: bool = True) -> tuple
             "min_silence_duration_ms": 350,
             "speech_pad_ms": 220,
         }
-    prompt = ASR_PROMPTS.get(language or "", ASR_PROMPT)
+    # Independent verification must not suggest the very name it validates.
+    prompt = "" if verify_wake else ASR_PROMPTS.get(language or "", ASR_PROMPT)
     if prompt:
         kw["initial_prompt"] = prompt
     segments, info = whisper_model.transcribe(audio, **kw)
@@ -1689,25 +1701,66 @@ def _whisper_once(audio, language: str | None, *, use_vad: bool = True) -> tuple
     return text, lang, lang_p, avg_lp, no_speech
 
 
-def _asr_pass(audio, language: str, *, use_vad: bool, rms: float):
+def _asr_pass(audio, language: str, *, use_vad: bool, rms: float, verify_wake: bool = False):
     text, lang, lang_p, avg_lp, no_speech = _whisper_once(
-        audio, language, use_vad=use_vad
+        audio, language, use_vad=use_vad, verify_wake=verify_wake
     )
-    text = _fix_asr(text)
+    # "Тендер", "блендер", etc. must never become an authorized wake word.
+    # Keep normal conversational corrections for subsequent/manual turns.
+    if not verify_wake:
+        text = _fix_asr(text)
+    original = text
     text = _scrub_hallucination(text)
     if not text or _looks_like_credits(text) or _THANKS_ONLY_RE.match(text):
+        log(f"[ASR/reject] reason=empty_or_filtered text={original!r}")
         if text:
             _note_hallucination(text)
             log(f"ASR drop hallucination: {text!r}")
         return "", language, lang_p, avg_lp, no_speech, False
-    ok = _asr_ok(text, avg_lp, no_speech, rms)
+    reason = _asr_rejection_reason(text, avg_lp, no_speech, rms)
+    ok = not reason
+    log(f"[ASR/decision] {'ACCEPT' if ok else 'REJECT'} text={text!r} "
+        f"reason={reason or 'passed'} q={avg_lp:.2f} ns={no_speech:.2f} rms={rms:.0f}")
     if not ok and _is_hallucination(text, avg_lp, rms):
         _note_hallucination(text)
     return text, language, lang_p, avg_lp, no_speech, ok
 
 
-def transcribe(pcm16: bytes) -> tuple[str, str, float, bool]:
+ASR_BACKEND = "whisper"
+
+
+def select_asr_backend(value):
+    global ASR_BACKEND
+    if value not in ("whisper", "parakeet"):
+        log(f"[ASR/backend] invalid selection: {value!r}")
+        return False
+    if value != ASR_BACKEND:
+        log(f"[ASR/backend] {ASR_BACKEND} -> {value}")
+        ASR_BACKEND = value
+    return True
+
+
+def transcribe(pcm16: bytes, *, verify_wake: bool = False) -> tuple[str, str, float, bool]:
+    if ASR_BACKEND == "parakeet":
+        try:
+            import parakeet_asr
+            if len(pcm16) < IN_RATE or _pcm_rms(pcm16) < ASR_MIN_RMS:
+                return "", "ru", 0.0, False
+            text, language = parakeet_asr.recognize(_pcm_for_whisper(pcm16))
+            text = _scrub_hallucination(text)
+            if not text or _looks_like_credits(text):
+                log("[ASR/parakeet] silence or filtered text")
+                return "", language or "ru", 0.0, False
+            log(f"[ASR/parakeet] text={text!r}")
+            return text, language or "ru", 0.0, True
+        except Exception as error:
+            log(f"[ASR/fallback] Parakeet failed: {error}; using Whisper for this recording")
+    return transcribe_whisper(pcm16, verify_wake=verify_wake)
+
+
+def transcribe_whisper(pcm16: bytes, *, verify_wake: bool = False) -> tuple[str, str, float, bool]:
     if not pcm16 or len(pcm16) < IN_RATE:
+        log(f"[ASR/reject] reason=short_audio bytes={len(pcm16)} minimum={IN_RATE} (500 ms)")
         return "", "ru", 0.0, False
     rms = _pcm_rms(pcm16)
     if rms < ASR_MIN_RMS:
@@ -1719,11 +1772,11 @@ def transcribe(pcm16: bytes) -> tuple[str, str, float, bool]:
     best = None
     for lang_try in ASR_LANGS:
         try:
-            got = _asr_pass(audio, lang_try, use_vad=True, rms=rms)
+            got = _asr_pass(audio, lang_try, use_vad=True, rms=rms, verify_wake=verify_wake)
         except Exception as e:
             log(f"ASR VAD fail ({lang_try}), retry raw: {e}")
             raw = pcm16_for_asr(pcm16, IN_RATE)
-            got = _asr_pass(raw, lang_try, use_vad=False, rms=rms)
+            got = _asr_pass(raw, lang_try, use_vad=False, rms=rms, verify_wake=verify_wake)
         text, lang, lang_p, avg_lp, no_speech, ok = got
         log(
             f"ASR lang={lang} lang_p={lang_p:.2f} q={avg_lp:.2f} "
@@ -2328,6 +2381,9 @@ async def _openai_pieces(messages: list[dict], n_pred: int):
 async def iter_llm_sentences(prompt: str, lang: str, asr_p: float, history: list[dict], device_context: str = ""):
     payload = _llm_payload(prompt, lang, asr_p, True, history, device_context)
     n_pred = int(payload.pop("_n_pred", 90))
+    if _command_executor.get() is not None:
+        n_pred += 160  # Budget for a hidden action, without shortening speech.
+        payload.setdefault("options", {})["num_predict"] = n_pred
     n_temp = float(payload.pop("_n_temp", 0.22))
     buf = ""
     n_ok = 0
@@ -2342,7 +2398,7 @@ async def iter_llm_sentences(prompt: str, lang: str, asr_p: float, history: list
         else:
             pieces = _ollama_pieces(payload)
         async with aclosing(pieces):
-            async for piece in pieces:
+            async for piece in device_commands.speech_only(pieces, _command_executor.get()):
                 if _cjk_heavy(piece):
                     dropped_cjk = True
                     log("LLM CJK chunk skipped")
@@ -2374,6 +2430,9 @@ async def iter_llm_sentences(prompt: str, lang: str, asr_p: float, history: list
                 yield _story_fallback(history)
             elif n_ok == 0:
                 yield "Мозок з'їхав на чужу мову. Повтори українською або російською."
+    except device_commands.InvalidCommand as e:
+        log(f"[Command/reject] {e}")
+        yield "Не вдалося виконати команду. Уточни, що саме зробити."
     except Exception as e:
         log(f"LLM stream error ({LLM_PROVIDER}): {e}")
         if LLM_PROVIDER == "grok":
@@ -2633,7 +2692,9 @@ async def _iter_checked_reply(text: str, lang: str, asr_p: float, history: list,
                 grok_break_chain("canned/repeat during streaming")
                 if accepted:
                     log("LLM repeat in tail — keep accepted prefix, drop tail")
-                    return
+                    if _command_executor.get() is None:
+                        return
+                    continue
                 discarded.append(sentence)
                 log("LLM canned/repeat opening — skip within same response")
                 continue
@@ -2693,7 +2754,7 @@ async def _planner_model_intent(text: str, pending: dict | None) -> dict | None:
     instructions = (
         "Extract the user's reminder intent from imperfect Russian/Ukrainian speech recognition. "
         "Reply with exactly one JSON object, no markdown: "
-        '{"kind":"relative|daily|list|incomplete|none",'
+        '{"kind":"relative|daily|list|cancel|incomplete|none",'
         '"seconds":integer,"hour":integer,"minute":integer,"text":"task",'
         '"scope":"today|all"}. '
         "For relative use total seconds (5 to 86400). For daily use 24-hour local time. "
@@ -2710,6 +2771,12 @@ async def _planner_model_intent(text: str, pending: dict | None) -> dict | None:
         "utterance='выключить телевизор' => "
         "{\"kind\":\"relative\",\"seconds\":60,\"text\":\"выключить телевизор\"}. "
         "Questions about today's plans or active reminders are list requests. "
+        "Explicit requests to cancel/stop a countdown timer are kind=cancel. "
+        "For cancel use scope=nearest for an unspecified/current/nearest timer, all only when explicitly requested, "
+        "or named with text containing the requested task name. Never invent timer IDs. "
+        "Example: 'Таймер більше не потрібен, прибери його' => {\"kind\":\"cancel\",\"scope\":\"nearest\",\"text\":\"\"}. "
+        "Cancellation here supports relative timers only, not daily reminders. "
+        "Negations such as 'не отменяй таймер' are none. "
         "Ordinary conversation, hypotheticals and unclear intent are none. "
         "Never invent a time or a task. If a previous reminder draft is supplied, "
         "use its time only when the new utterance answers the missing task."
@@ -2770,7 +2837,8 @@ async def _planner_model_intent(text: str, pending: dict | None) -> dict | None:
 
 
 async def run_turn(ws, pcm_in: bytes, prompt: str, history: list, wake_invocation: bool = False,
-                   reminders: list[dict] | None = None, reminder_clock_ready: bool = False) -> None:
+                   reminders: list[dict] | None = None, reminder_clock_ready: bool = False,
+                   followup: bool = False, environment: dict | None = None) -> None:
     timing = TurnTiming(log)
     pacer = PcmPacer(OUT_RATE)
     delivered: list[str] = []
@@ -2802,13 +2870,15 @@ async def run_turn(ws, pcm_in: bytes, prompt: str, history: list, wake_invocatio
 
     keeper = asyncio.create_task(keepalive())
     try:
-        log(f"STT {len(pcm_in)} bytes ({whisper_device}/{whisper_name}) …")
-        text, lang, asr_p, asr_ok = await asyncio.to_thread(transcribe, pcm_in)
+        log(f"STT {len(pcm_in)} bytes (backend={ASR_BACKEND}; Whisper fallback={whisper_device}/{whisper_name}) …")
+        text, lang, asr_p, asr_ok = await asyncio.to_thread(transcribe, pcm_in, verify_wake=wake_invocation)
         timing.mark("stt_done")
         log(f"ASR: {text!r} trusted={asr_ok}")
         if wake_invocation:
             validated = voice_commands.validated_wake_question(text) if asr_ok else None
             if validated is None:
+                log("[Wake/reject] " + ("ASR не прошёл фильтр качества" if not asr_ok else
+                    "в распознанном тексте нет разрешённого обращения к Бендеру"))
                 log("Wake rejected: no verified invocation — silence, no LLM/TTS/history")
                 # Existing firmware already understands this command and will
                 # close its follow-up window even before wake_rejected support.
@@ -2817,6 +2887,7 @@ async def run_turn(ws, pcm_in: bytes, prompt: str, history: list, wake_invocatio
                 await ws.send(dumps({"type": "response.done", "wake_rejected": True}))
                 return
             text = validated
+            log("[Wake/accept] обращение подтверждено; " + ("есть вопрос" if text else "только обращение"))
             if not text:
                 reply = next_wake_ack()
                 log(f"Wake invocation only — short acknowledgement {reply!r}, then follow-up")
@@ -2832,6 +2903,12 @@ async def run_turn(ws, pcm_in: bytes, prompt: str, history: list, wake_invocatio
             log(f"Wake question: {text!r}")
         if not text or not asr_ok:
             log("ASR drop (тиша або сміття) — без LLM, історію не псуємо")
+            if followup:
+                log("[Followup/quiet] запись отклонена — молча закрываю диалог, без переспроса")
+                await ws.send(dumps({"type": "device.command", "name": "conversation.end", "args": {}}))
+                await ws.send(dumps({"type": "response.output_audio.done"}))
+                await ws.send(dumps({"type": "response.done"}))
+                return
             reply = _miss_fallback()
             log(f"ASR miss → {reply!r}")
             pcm_out = await synth_sentence(reply)
@@ -2839,10 +2916,10 @@ async def run_turn(ws, pcm_in: bytes, prompt: str, history: list, wake_invocatio
         else:
             if _planner_draft_until < perf_counter():
                 _planner_draft = None
-            planner = None
+            planner = planner_intent.direct_cancel(text)
             planner_attempted = planner_intent.candidate(text, _planner_draft is not None)
-            if planner_attempted:
-                planner = await _planner_model_intent(text, _planner_draft)
+            # Flexible requests are interpreted by the main model using the
+            # command catalog, not by a separate keyword-gated model request.
             plan_scope = (planner["scope"] if planner and planner["kind"] == "list" else
                           voice_commands.reminder_query_scope(text) if planner is None else None)
             if plan_scope:
@@ -2871,7 +2948,11 @@ async def run_turn(ws, pcm_in: bytes, prompt: str, history: list, wake_invocatio
                 return
             history.append({"role": "user", "content": text})
             planner_cmd = None
-            if planner and planner["kind"] in ("relative", "daily"):
+            if planner and planner["kind"] == "cancel":
+                _planner_draft = None
+                name, args, reply = planner_intent.cancel_command(planner, reminders)
+                planner_cmd = voice_commands.VoiceCommand(name, args, (reply,))
+            elif planner and planner["kind"] in ("relative", "daily"):
                 if not planner["text"]:
                     _planner_draft = planner
                     _planner_draft_until = perf_counter() + 90
@@ -2901,12 +2982,15 @@ async def run_turn(ws, pcm_in: bytes, prompt: str, history: list, wake_invocatio
                     # device still drains the spoken reply before going idle.
                     await ws.send(dumps({"type": "device.command", "name": send_name, "args": {}}))
                     grok_break_chain("conversation ended")
+                elif send_name == "timer.cancel":
+                    # Stop the countdown before synthesis, even if TTS fails.
+                    await ws.send(dumps({"type": "device.command", "name": send_name, "args": play_args}))
                 pcm_out = await synth_sentence(reply)
                 await send_sentence(pcm_out)
                 history.append({"role": "assistant", "content": reply})
                 if send_name != "conversation.end":
                     grok_break_chain("device command added to local history")
-                if send_name and send_name != "conversation.end":
+                if send_name and send_name not in ("conversation.end", "timer.cancel"):
                     await ws.send(dumps({
                         "type": "device.command",
                         "name": send_name,
@@ -2917,11 +3001,38 @@ async def run_turn(ws, pcm_in: bytes, prompt: str, history: list, wake_invocatio
             else:
                 reply_lang = _reply_lang(text, lang)
                 log(f"LLM {LLM_PROVIDER} (reply_lang={reply_lang})")
-                await stream_speech(
-                    _iter_checked_reply(text, reply_lang, asr_p, history, timing,
-                        voice_commands.reminder_model_context(reminders, reminder_clock_ready)),
-                    synth_sentence, send_sentence, delivered,
-                )
+                issued = []
+                pending = []
+
+                async def dispatch(command):
+                    await ws.send(dumps({"type": "device.command", **command}))
+                    log(f"[Command/send] {command['name']} {command['args']}")
+                    grok_break_chain("device command added to local history")
+
+                async def execute(value):
+                    command = device_commands.validate(value, DEVICE_STATIONS or [], reminders)
+                    if issued:
+                        if command == issued[0]:
+                            return  # A repeated block must not create two timers.
+                        raise device_commands.InvalidCommand("Only one action per turn")
+                    issued.append(command)
+                    if command["name"] in ("radio.on", "radio.next", "radio.prev", "radio.station"):
+                        pending.append(command)  # Do not interrupt the spoken reply.
+                    else:
+                        await dispatch(command)
+
+                token = _command_executor.set(execute)
+                try:
+                    await stream_speech(
+                        _iter_checked_reply(text, reply_lang, asr_p, history, timing,
+                            voice_commands.reminder_model_context(reminders, reminder_clock_ready)
+                            + "\n" + device_commands.instructions(DEVICE_STATIONS or [], reminders, reminder_clock_ready, environment)),
+                        synth_sentence, send_sentence, delivered,
+                    )
+                    for command in pending:
+                        await dispatch(command)
+                finally:
+                    _command_executor.reset(token)
                 history.append({"role": "assistant", "content": _join_reply(delivered)})
                 reply_recorded = True
                 fold_old_turns(history)
@@ -2953,6 +3064,7 @@ async def run_turn(ws, pcm_in: bytes, prompt: str, history: list, wake_invocatio
         keeper.cancel()
         await asyncio.gather(keeper, return_exceptions=True)
         timing.mark("turn_done")
+        log("[Voice/server] обработка завершена; готовность микрофона подтвердит колонка после проигрывания")
 
 
 def lan_ipv4() -> list[str]:
@@ -3181,6 +3293,10 @@ async def handle(ws) -> None:
     global DEVICE_CURRENT_STATION
     log(f"client {ws.remote_address}")
     buf = bytearray()
+    connection_id = uuid.uuid4().hex[:6]
+    turn_number = 0
+    committed_voice_mode = None
+    log(f"[Voice/{connection_id}] подключение открыто")
     prompt = bender_prompt()
     await ws.send(dumps({"type": "session.created"}))
     try:
@@ -3194,6 +3310,7 @@ async def handle(ws) -> None:
             t = ev.get("type") or ""
             if t == "session.update":
                 sess = ev.get("session") if isinstance(ev.get("session"), dict) else {}
+                select_asr_backend(sess.get("asr_backend", "whisper"))
                 if not select_runtime_model(sess.get("llm_model", "auto")):
                     log("[LLM] invalid model in session.update")
                 if type(sess.get("current_station")) is int:
@@ -3229,24 +3346,52 @@ async def handle(ws) -> None:
             elif t == "input_audio_buffer.append":
                 audio = ev.get("audio") or ""
                 if audio:
+                    if not buf:
+                        log(f"[Voice/{connection_id}] начали приходить аудиоданные")
                     buf.extend(base64.b64decode(audio))
             elif t == "input_audio_buffer.clear":
+                log(f"[Voice/{connection_id}] очистка буфера: {len(buf)} bytes")
                 buf.clear()
                 await ws.send(dumps({"type": "input_audio_buffer.cleared"}))
             elif t == "input_audio_buffer.commit":
+                log(f"[Voice/{connection_id}] COMMIT: {len(buf)} bytes, {len(buf)*1000//(IN_RATE*2)} ms")
                 await ws.send(dumps({"type": "input_audio_buffer.committed"}))
+            elif t == "device.voice_diagnostic":
+                # Current firmware sends this before commit/response.create.
+                # Use only the recording's commit, never a stale listening event.
+                if ev.get("event") == "commit":
+                    committed_voice_mode = ev.get("mode") if ev.get("mode") in ("wake", "followup", "ptt") else None
+                elif ev.get("event") in ("cancel", "discard", "closed"):
+                    committed_voice_mode = None
+                message = voice_diagnostics.device_message(ev)
+                if message:
+                    log(f"[Voice/{connection_id}] {message}")
             elif t == "response.create":
+                select_asr_backend(ev.get("asr_backend", "whisper"))
+                followup = committed_voice_mode == "followup" and ev.get("wake_invocation") is not True
+                committed_voice_mode = None
                 if not select_runtime_model(ev.get("llm_model", "auto")):
                     log("[LLM] invalid model in response.create")
                 if type(ev.get("current_station")) is int:
                     DEVICE_CURRENT_STATION = ev["current_station"]
                 pcm_in = bytes(buf)
                 buf.clear()
-                await run_turn(ws, pcm_in, prompt, CHAT,
-                               wake_invocation=ev.get("wake_invocation") is True,
-                               reminders=ev.get("reminders") if isinstance(ev.get("reminders"), list) else None,
-                               reminder_clock_ready=ev.get("reminder_clock_ready") is True)
+                turn_number += 1
+                request_tag = f"{connection_id}/{turn_number}"
+                started = perf_counter()
+                log(f"[Voice/{request_tag}] START bytes={len(pcm_in)} "
+                    f"audio_ms={len(pcm_in)*1000//(IN_RATE*2)} "
+                    f"wake_validation={ev.get('wake_invocation') is True} model={LLM_PROVIDER}")
+                try:
+                    await run_turn(ws, pcm_in, prompt, CHAT,
+                                   wake_invocation=ev.get("wake_invocation") is True,
+                                   reminders=ev.get("reminders") if isinstance(ev.get("reminders"), list) else None,
+                                   reminder_clock_ready=ev.get("reminder_clock_ready") is True,
+                                   followup=followup, environment=ev.get("environment"))
+                finally:
+                    log(f"[Voice/{request_tag}] END server_ms={round((perf_counter()-started)*1000)}")
             elif t == "response.cancel":
+                log(f"[Voice/{connection_id}] отмена; удалено {len(buf)} bytes")
                 buf.clear()
             elif t == "character.preview":
                 await run_character_preview(ws, ev)
@@ -3288,7 +3433,9 @@ async def handle(ws) -> None:
             elif t in ("ping",):
                 await ws.send(dumps({"type": "pong"}))
     except websockets.exceptions.ConnectionClosed:
-        log("client disconnected")
+        log(f"[Voice/{connection_id}] соединение оборвалось; в буфере {len(buf)} bytes")
+    finally:
+        log(f"[Voice/{connection_id}] подключение закрыто; неотправленный буфер {len(buf)} bytes")
 
 
 async def main() -> None:

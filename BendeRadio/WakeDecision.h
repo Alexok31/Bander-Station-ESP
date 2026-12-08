@@ -2,12 +2,14 @@
 #include <cstdint>
 
 namespace WakeDecision {
-// The board measured 130-155 ms per former 100 ms decision. Keep all DSP
-// frames, but run the frozen model every 200 ms instead of overrunning PCM.
+// Runtime 9 measured 235-258 ms per 200 ms of audio on the assembled device.
+// DSP itself costs about half the audio duration, with another 140-150 ms for
+// Invoke. A 300 ms hop leaves almost no headroom; 400 ms sustains the stream.
+// Keep EVERY PCM sample / DSP frame; only space out frozen-model invocations.
 constexpr uint32_t featureStepMs = 100;
-constexpr uint32_t intervalMs = 200;
-// Two scores 200 ms apart span the same 200 ms as three scores 100 ms apart.
-// Keeping three here would require 400 ms and reject short utterances.
+constexpr uint32_t intervalMs = 400;
+// Keep two confirmations and the learned threshold. All four cadence phases
+// retain the previous decisions on the 37 recorded holdout clips.
 constexpr uint32_t confirmations = 2;
 constexpr uint32_t refractoryMs = 2000;
 constexpr float threshold = .25f;

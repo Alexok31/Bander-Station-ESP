@@ -178,6 +178,20 @@ bool addDaily(uint8_t hour, uint8_t minute, const char* text, uint32_t* id) {
     return false;
 }
 
+bool cancelTimer(uint32_t id) {
+    if (!id) return false;
+    portENTER_CRITICAL(&lock);
+    for (auto& slot : slots) {
+        if (slot.id == id && !slot.daily) {
+            slot = Slot{};
+            portEXIT_CRITICAL(&lock);
+            return true;
+        }
+    }
+    portEXIT_CRITICAL(&lock);
+    return false;
+}
+
 bool cancel(uint32_t id) {
     if (!id) return false;
     StorageGuard guard;

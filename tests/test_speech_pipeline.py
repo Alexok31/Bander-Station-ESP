@@ -17,6 +17,8 @@ SERVER_DIR = Path(__file__).resolve().parents[1] / "BendeRadio/examples/BenderRe
 sys.path.insert(0, str(SERVER_DIR))
 import planner_intent
 import voice_commands
+import device_commands
+from contextvars import ContextVar
 from speech_pipeline import PcmPacer, TurnTiming, stream_speech
 
 
@@ -186,6 +188,9 @@ def load_server_functions():
         "asyncio": asyncio, "aclosing": aclosing, "base64": base64, "re": re,
         "perf_counter": perf_counter, "_planner_draft": None, "_planner_draft_until": 0,
         "planner_intent": planner_intent,
+        "ASR_BACKEND": "whisper", "select_asr_backend": lambda value: True,
+        "device_commands": device_commands,
+        "_command_executor": ContextVar("test_command_executor", default=None),
         "_planner_model_intent": lambda *args: asyncio.sleep(0, result=None),
         "TurnTiming": TurnTiming, "stream_speech": stream_speech, "PcmPacer": PcmPacer,
         "OUT_RATE": 24000,
@@ -198,7 +203,7 @@ def load_server_functions():
         "_wake_ack_pcm": {},
         "bender_prompt": lambda: "character prompt", "log": logs.append,
         "grok_break_chain": lambda reason: None,
-        "transcribe": lambda pcm: ("Розкажи щось.", "uk", 1.0, True),
+        "transcribe": lambda pcm, **kwargs: ("Розкажи щось.", "uk", 1.0, True),
         "synth": lambda text: b"\x01\x00" * 300,
         "voice_commands": SimpleNamespace(match=lambda *args: None,
             reminder_query_scope=voice_commands.reminder_query_scope,
@@ -214,12 +219,62 @@ def load_server_functions():
 
 
 class ServerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_followup_mode_is_taken_from_commit_and_consumed_once(self):
+        import uuid
+        import voice_diagnostics
+        ns, logs = load_server_functions()
+        tree = ast.parse((SERVER_DIR / 'server.py').read_text(encoding='utf-8'))
+        handler = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == 'handle')
+        exec(compile(ast.Module(body=[handler], type_ignores=[]), 'server-handler', 'exec'), ns)
+        calls = []
+        async def turn(*args, **kwargs): calls.append(kwargs['followup'])
+        ns.update(uuid=uuid, json=json, voice_diagnostics=voice_diagnostics,
+                  IN_RATE=24000, CHAT=[], select_runtime_model=lambda value: True,
+                  run_turn=turn)
+        class Socket:
+            remote_address = ('test', 1)
+            async def send(self, raw): pass
+            def __aiter__(self):
+                async def events():
+                    for event in [
+                        {'type': 'device.voice_diagnostic', 'event': 'commit', 'mode': 'followup'},
+                        {'type': 'response.create'},
+                        {'type': 'response.create'},
+                        {'type': 'device.voice_diagnostic', 'event': 'commit', 'mode': 'ptt'},
+                        {'type': 'response.create'},
+                        {'type': 'device.voice_diagnostic', 'event': 'commit', 'mode': 'followup'},
+                        {'type': 'response.create', 'wake_invocation': True},
+                    ]:
+                        yield json.dumps(event)
+                return events()
+        await ns['handle'](Socket())
+        self.assertEqual(calls, [True, False, False, False], logs)
+
+    async def test_timer_cancel_reaches_device_before_tts_without_llm(self):
+        ns, logs = load_server_functions()
+        ns['voice_commands'] = voice_commands
+        ns['transcribe'] = lambda pcm, **kwargs: ('Скасуй таймер', 'uk', 1, True)
+        wire = []
+        async def send(raw): wire.append(json.loads(raw))
+        async def forbidden(*args): self.fail('Explicit cancellation needs no LLM')
+        ns['_planner_model_intent'] = forbidden
+        def synth(text):
+            self.assertTrue(any(m.get('name') == 'timer.cancel' for m in wire))
+            return b'\x01\x00' * 300
+        ns['synth'] = synth
+        await ns['run_turn'](SimpleNamespace(send=send), b'input', '', [], reminders=[
+            {'id': 2147483649, 'daily': False, 'text': 'чай', 'remaining_seconds': 65}])
+        commands = [m for m in wire if m.get('name') == 'timer.cancel']
+        self.assertEqual(len(commands), 1, logs)
+        self.assertEqual(commands[0]['args'], {'ids': [2147483649]})
+        self.assertEqual(wire[-1]['type'], 'response.done')
+
     async def test_timer_command_then_followup_receives_live_device_state(self):
         ns, logs = load_server_functions()
         ns['voice_commands'] = voice_commands
         resets, wire, contexts = [], [], []
         ns['grok_break_chain'] = resets.append
-        ns['transcribe'] = lambda pcm: ('Нагадай через хвилину вимкнути плиту', 'uk', 1, True)
+        ns['transcribe'] = lambda pcm, **kwargs: ('Нагадай через хвилину вимкнути плиту', 'uk', 1, True)
         ns['_planner_model_intent'] = lambda *args: asyncio.sleep(0, result={
             'kind': 'relative', 'seconds': 60, 'text': 'вимкнути плиту'})
         async def send(raw): wire.append(json.loads(raw))
@@ -231,7 +286,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         await ns['run_turn'](SimpleNamespace(send=send), b'input', '', history, reminders=[])
         self.assertTrue(any(m.get('name') == 'reminder.add' for m in wire), logs)
         self.assertIn('device command added to local history', resets)
-        ns['transcribe'] = lambda pcm: ('Ти пам’ятаєш, що зробив?', 'uk', 1, True)
+        ns['transcribe'] = lambda pcm, **kwargs: ('Ти пам’ятаєш, що зробив?', 'uk', 1, True)
         await ns['run_turn'](SimpleNamespace(send=send), b'input', '', history,
             reminders=[{'text': 'вимкнути плиту', 'daily': False, 'remaining_seconds': 43}])
         self.assertEqual(len(contexts), 1, logs)
@@ -248,7 +303,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_wake_name_plays_short_ack_then_opens_followup(self):
         import voice_commands
         self.ns['voice_commands'] = voice_commands
-        self.ns['transcribe'] = lambda pcm: ('Привет, Бендер!', 'ru', 1, True)
+        self.ns['transcribe'] = lambda pcm, **kwargs: ('Привет, Бендер!', 'ru', 1, True)
         def forbidden(*args): self.fail('Wake name alone must not reach LLM or memory')
         self.ns['handle_personal_command'] = forbidden
         spoken=[]
@@ -267,7 +322,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
     async def test_wake_ack_uses_prepared_audio(self):
         import voice_commands
         self.ns['voice_commands'] = voice_commands
-        self.ns['transcribe'] = lambda pcm: ('Привет, Бендер!', 'ru', 1, True)
+        self.ns['transcribe'] = lambda pcm, **kwargs: ('Привет, Бендер!', 'ru', 1, True)
         self.ns['next_wake_ack'] = lambda: 'ready'
         self.ns['_wake_ack_pcm'] = {'ready': b'\x01\x00' * 300}
         self.ns['synth'] = lambda text: self.fail('Cached acknowledgement must skip TTS/RVC')
@@ -286,7 +341,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         for text, ok in (('щелчок', True), ('Бам-бам', True), ('Привет, блендер', True),
                          ('Бендер', False)):
             with self.subTest(text=text, asr_ok=ok):
-                self.ns['transcribe'] = lambda pcm, text=text, ok=ok: (text, 'ru', 1, ok)
+                self.ns['transcribe'] = lambda pcm, text=text, ok=ok, **kwargs: (text, 'ru', 1, ok)
                 wire=[]
                 async def send(raw): wire.append(json.loads(raw))
                 history=list(self.history)
@@ -306,7 +361,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                 ns,_=load_server_functions()
                 ns['voice_commands']=voice_commands
                 text='Привіт, Бендер, як справи?'
-                ns['transcribe']=lambda pcm:(text,'uk',1,True)
+                ns['transcribe']=lambda pcm, **kwargs:(text,'uk',1,True)
                 ns['next_wake_ack']=lambda: self.fail('Question must not trigger the greeting')
                 prompts=[]
                 async def model(prompt,lang,prob,history,device_context=''):
@@ -325,7 +380,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
     async def test_wake_and_goodbye_in_one_utterance_still_ends_dialogue(self):
         import voice_commands
         self.ns['voice_commands']=voice_commands
-        self.ns['transcribe']=lambda pcm:('Привет, Бендер, пока!','ru',1,True)
+        self.ns['transcribe']=lambda pcm, **kwargs:('Привет, Бендер, пока!','ru',1,True)
         wire=[]
         async def send(raw):wire.append(json.loads(raw))
         history=[]
@@ -571,7 +626,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                 ns, _ = load_server_functions()
                 wire, resets, spoken = [], [], []
                 ns['voice_commands'] = voice_commands
-                ns['transcribe'] = lambda pcm: ('Пока, Бендер!', 'ru', 1, True)
+                ns['transcribe'] = lambda pcm, **kwargs: ('Пока, Бендер!', 'ru', 1, True)
                 ns['grok_break_chain'] = resets.append
                 def synth(text):
                     spoken.append(text)
@@ -591,7 +646,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(history[-1]['content'], spoken[0])
 
     async def test_asr_miss_does_not_pollute_history(self):
-        self.ns["transcribe"] = lambda pcm: ("", "uk", 0, False)
+        self.ns["transcribe"] = lambda pcm, **kwargs: ("", "uk", 0, False)
         wire = []
 
         async def send(raw):
@@ -602,8 +657,27 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(history, [])
         self.assertEqual(wire[-1], "response.done")
 
+    async def test_followup_noise_closes_silently_without_history_or_models(self):
+        for text in ('', 'нерозбірливий шум'):
+            with self.subTest(text=text):
+                self.ns['transcribe'] = lambda pcm, **kwargs: (text, 'uk', 0, False)
+                def forbidden(*args):
+                    self.fail('Rejected follow-up must not invoke speech, memory or LLM')
+                for name in ('synth', 'handle_personal_command', 'iter_llm_sentences'):
+                    self.ns[name] = forbidden
+                wire = []
+                async def send(raw): wire.append(json.loads(raw))
+                history = [{'role': 'user', 'content': 'Як справи?'}]
+                before = list(history)
+                await self.ns['run_turn'](SimpleNamespace(send=send), b'noise', '', history, followup=True)
+                self.assertEqual(history, before)
+                self.assertEqual(wire, [
+                    {'type': 'response.created'},
+                    {'type': 'device.command', 'name': 'conversation.end', 'args': {}},
+                    {'type': 'response.output_audio.done'}, {'type': 'response.done'}])
+
     async def test_uncertain_nonempty_asr_only_asks_to_repeat(self):
-        self.ns["transcribe"] = lambda pcm: ("А то я буду взять рапунт на верхнюю школу", "ru", 1, False)
+        self.ns["transcribe"] = lambda pcm, **kwargs: ("А то я буду взять рапунт на верхнюю школу", "ru", 1, False)
         def forbidden(*args):
             self.fail("Uncertain speech must not reach memory, commands or the LLM")
         for name in ("handle_personal_command", "favorite_voice_command", "iter_llm_sentences"):

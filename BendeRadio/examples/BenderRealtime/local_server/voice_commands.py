@@ -227,7 +227,15 @@ def wake_question(text: str) -> str:
 
 _VALID_WAKE_PREFIX = re.compile(
     r'^\s*["«“]*(?:(?:прив[еі]т|эй|ей|гей|hey)'
-    r'[\s,!.:;—–-]*)?(?:бендере?|bender)(?!\w)'
+    r'[\s,!.:;—–-]*)?(?:дядя[\s,!.:;—–-]+)?(?:б[еэ]ндере?|bender)(?!\w)'
+    r'[\s,!.?:;—–\-"»”]*', re.IGNORECASE
+)
+
+# Observed Whisper spellings in real device logs. Require an explicit greeting
+# for these variants; do not fuzzy-match arbitrary words or a bare alias.
+_VALID_WAKE_ASR_PREFIX = re.compile(
+    r'^\s*["«“]*(?:прив[еі]т|эй|ей|гей)'
+    r'[\s,!.:;—–-]+(?:бандер|бендру|бандру|бандр|вентер|беннер|трендер)(?!\w)'
     r'[\s,!.?:;—–\-"»”]*', re.IGNORECASE
 )
 
@@ -238,7 +246,7 @@ def validated_wake_question(text: str) -> str | None:
     A local keyword score is only a candidate: unrelated noise/speech must
     never become a normal conversation merely because the board woke up.
     """
-    match = _VALID_WAKE_PREFIX.match(text or '')
+    match = _VALID_WAKE_PREFIX.match(text or '') or _VALID_WAKE_ASR_PREFIX.match(text or '')
     return (text[match.end():].strip() if match else None)
 
 

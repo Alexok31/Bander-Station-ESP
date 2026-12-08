@@ -11,11 +11,15 @@
 #include <EEManager.h>
 #include <EncButton.h>
 #include <FastLED.h>
-#include <GyverMAX7219.h>
+#include "FaceMatrix.h"
 #include "MatrixRecovery.h"
 #include "LiquidMouth.h"
 #include "TiltEyes.h"
+#include "IdleEyes.h"
+#include "LoopTrace.h"
 #include "CountdownFace.h"
+#include "HabitSchedule.h"
+#include <esp_random.h>
 
 #include "battery.h"
 #include "battery_matrix.h"
@@ -28,6 +32,7 @@
 #include "tmr.h"
 #include "BenderAi.h"
 #include "mpu6050.h"
+#include "EnvironmentSensor.h"
 #include "secrets.h"
 
 static inline uint8_t mouth_gfx_on(bool invert) {
@@ -40,6 +45,11 @@ static inline uint8_t mouth_gfx_off(bool invert) {
 static uint32_t s_face_last_live_ms = 0;
 static bool s_wake_on_shake = true;
 static bool s_tilt_eyes_enabled = true;
+static IdleEyes::Life s_eye_life;
+static IdleEyes::Frame s_eye_life_frame;
+static uint8_t s_eye_life_options = 3;
+static BenderHabits::Schedule s_habits;
+static uint8_t s_habit_mode = 1, s_habit_roughness = 45;
 // Shared with the liquid mouth; calibration updates both in one atomic write.
 static std::atomic<uint32_t> s_liquid_reference{0x40000000u};
 static uint32_t s_face_calm_after_ms = RadioConfig::benderFaceCalmAfterMs;
@@ -67,7 +77,7 @@ static void react_to_life(BenderEvent event) {
 
 static bool matrix_face_awake() {
     if (radioState.state || bender_ai_busy() || airplay_playing()) {
-        s_face_last_live_ms = millis();
+        if (!bender_ai_habit_playing()) s_face_last_live_ms = millis();
         return true;
     }
     return BenderBehavior::faceAwake(millis(), s_face_last_live_ms, s_face_calm_after_ms);
@@ -182,7 +192,7 @@ static void radio_step_station(int dir) {
 }
 
 // data
-MAX7219<5, 1, RadioConfig::mtrxCs, RadioConfig::mtrxDat, RadioConfig::mtrxClk> mtrx;
+FaceMatrix mtrx;
 Data radioState;
 EEManager memory(radioState);
 Audio audio;
@@ -218,6 +228,11 @@ static MatrixRecoverySchedule s_matrix_recovery;
 static bool s_countdown_visible = false;
 static uint32_t s_countdown_seconds = 0;
 static Tmr* s_countdown_overlay_timer = nullptr;
+static std::atomic<uint8_t> s_matrix_test_request{0};
+static uint8_t s_matrix_test_mask = 0;
+static uint32_t s_matrix_test_until = 0;
+
+void matrix_request_test(uint8_t mask) { s_matrix_test_request.store(mask & 3); }
 
 static void matrix_flush(bool force = false) {
     const uint32_t now = millis();
@@ -231,10 +246,24 @@ static void matrix_flush(bool force = false) {
         }
     }
     s_matrix_last_flush_ms = now;
+    if (s_matrix_test_mask && (int32_t)(s_matrix_test_until - now) > 0) {
+        uint8_t saved[sizeof(mtrx.buffer)];
+        memcpy(saved, mtrx.buffer, sizeof(saved));
+        for (uint8_t module = 0; module < RadioConfig::matrixModuleCount; ++module) {
+            if (!(s_matrix_test_mask & (module < 3 ? 1 : 2))) continue;
+            const int x = module * 8;
+            mtrx.rect(x, 0, x + 7, 7, GFX_CLEAR);
+            mtrx.rect(x, 0, x + 7, 7, GFX_STROKE);
+            mtrx.line(x, 0, x + 7, 7);
+        }
+        mtrx.update();
+        memcpy(mtrx.buffer, saved, sizeof(saved));
+        return;
+    }
     // Compose only for transmission, then restore the underlying face frame.
-    // Volume, battery, games and AI faces retain their own framebuffer.
-    if (!force && s_countdown_visible && !pong_active() && !s_mode_pick_active &&
-        !bender_ai_busy() && bender_ai_face_state() == BenderFaceState::Idle &&
+    // The timer owns the mouth even during speech; eyes keep their AI expression.
+    // Explicit volume/battery overlays and games retain priority.
+    if (s_countdown_visible && !pong_active() && !s_mode_pick_active &&
         !(s_countdown_overlay_timer && s_countdown_overlay_timer->state())) {
         uint8_t saved[sizeof(mtrx.buffer)];
         memcpy(saved, mtrx.buffer, sizeof(saved));
@@ -286,21 +315,13 @@ void upd_bright() {
 }
 
 static void matrix_write_register_all(uint8_t reg, uint8_t value) {
-    // All five chained drivers receive a complete 16-bit command. Keep this
-    // on core0, alongside every other matrix write, to avoid interleaved SPI.
-    digitalWrite(RadioConfig::mtrxCs, HIGH);
-    digitalWrite(RadioConfig::mtrxClk, LOW);
-    digitalWrite(RadioConfig::mtrxCs, LOW);
-    for (uint8_t i = 0; i < RadioConfig::matrixModuleCount; ++i) {
-        shiftOut(RadioConfig::mtrxDat, RadioConfig::mtrxClk, MSBFIRST, reg);
-        shiftOut(RadioConfig::mtrxDat, RadioConfig::mtrxClk, MSBFIRST, value);
-    }
-    digitalWrite(RadioConfig::mtrxCs, HIGH);
+    // Both chains, on the UI core alongside every other display write.
+    mtrx.writeRegisterAll(reg, value);
 }
 
 static void matrix_reassert_configuration() {
     // Unlike begin(), this does not clear the framebuffer or reset brightness.
-    matrix_restore_registers(matrix_write_register_all, [] { upd_bright(); }, [] { mtrx.update(); });
+    matrix_restore_registers(matrix_write_register_all, [] { upd_bright(); }, [] { matrix_flush(true); });
 }
 
 uint8_t matrix_get_base_brightness() {
@@ -492,6 +513,21 @@ static bool draw_tilt_eyes() {
     return true;
 }
 
+static bool draw_idle_life_eyes() {
+    const auto& f = s_eye_life_frame;
+    if (!f.visible) return false;
+    mtrx.rect(RadioConfig::analyzWidth, 0, RadioConfig::analyzWidth + 15, 7, GFX_CLEAR);
+    for (uint8_t i = 0; i < 2; ++i) {
+        draw_eye(i);
+        draw_eyeb(i, f.x, f.y);
+        const uint8_t x = RadioConfig::analyzWidth + i*8;
+        const uint8_t lid = i ? f.rightLid : f.leftLid;
+        if (lid) mtrx.rect(x, 0, x+7, lid-1, GFX_CLEAR);
+        if (lid >= 6) mtrx.lineH(7, x, x+7, GFX_CLEAR);
+    }
+    return true;
+}
+
 // Радио выкл.: статичные «спящие» глаза (тот же вид, что в change_state при !radioState.state).
 static void draw_eyes_radio_idle_off() {
     draw_eye(0);
@@ -506,6 +542,12 @@ static void draw_eyes_radio_idle_off() {
 static void draw_ai_eyes(BenderFaceState state, uint32_t elapsed) {
     const int x0 = RadioConfig::analyzWidth;
     mtrx.rect(x0, 0, x0 + 15, 7, GFX_CLEAR);
+    if (bender_ai_child_game() == 1 && state == BenderFaceState::Tired) {
+        // Peekaboo: closed lids, then open eyes with the next "ку-ку" clip.
+        mtrx.lineH(4, x0 + 1, x0 + 6);
+        mtrx.lineH(4, x0 + 9, x0 + 14);
+        return;
+    }
     for (uint8_t i = 0; i < 2; ++i) {
         draw_eye(i);
         const int x = x0 + i * 8;
@@ -1415,32 +1457,31 @@ void wifi_touch_activity() {
 }
 
 void syncWifiWithAudioSilence() {
+    // Both Arduino loop and UI call here. Do not repeatedly submit the same
+    // synchronous Wi-Fi driver command (formerly twice on every 1 ms UI tick).
+    static std::atomic_flag applying = ATOMIC_FLAG_INIT;
+    if (applying.test_and_set()) return;
+    struct Unlock { std::atomic_flag& flag; ~Unlock() { flag.clear(); } } unlock{applying};
+    static wifi_mode_t previousMode = WIFI_OFF;
+    static int previousPs = -1;
     const wifi_mode_t mode = WiFi.getMode();
     if (mode == WIFI_OFF) {
+        previousMode = WIFI_OFF;
+        previousPs = -1;
         return;
     }
-    // SoftAP / AP+STA: всегда без modem sleep — инакше WebUI и captive portal падают на части плат.
-    if (mode == WIFI_AP || mode == WIFI_AP_STA) {
-        WiFi.setSleep(false);
-        esp_wifi_set_ps(WIFI_PS_NONE);
-        return;
-    }
-
-    // STA: при выключенной политике явно снимаем PS (иначе остаётся SDK default MIN_MODEM и даёт сбои).
-    if (!RadioConfig::wifiSleepWhenSilent) {
-        WiFi.setSleep(false);
-        esp_wifi_set_ps(WIFI_PS_NONE);
-        return;
-    }
-
     const bool wifiIdleLong =
+        mode == WIFI_STA && RadioConfig::wifiSleepWhenSilent &&
         (RadioConfig::wifiIdleSleepAfterMs > 0) &&
         ((uint32_t)(millis() - s_wifi_last_activity_ms) >= RadioConfig::wifiIdleSleepAfterMs);
-    WiFi.setSleep(wifiIdleLong);
-    if (wifiIdleLong) {
-        esp_wifi_set_ps(RadioConfig::wifiIdlePsMaxModem ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM);
-    } else {
-        esp_wifi_set_ps(WIFI_PS_NONE);
+    const wifi_ps_type_t desired = wifiIdleLong
+        ? (RadioConfig::wifiIdlePsMaxModem ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM)
+        : WIFI_PS_NONE;
+    if (mode == previousMode && int(desired) == previousPs) return;
+    LoopTrace trace("ui", "wifi_power");
+    if (WiFi.setSleep(desired)) {
+        previousMode = mode;
+        previousPs = int(desired);
     }
 }
 
@@ -1598,9 +1639,12 @@ void apply_output_volume() {
 
 void free_uart0_from_i2s_pins() {
 #if defined(CONFIG_IDF_TARGET_ESP32S3)
-    // DevKit: UART0 RX=GPIO44, TX=GPIO43. Наш I2S BCLK = 44.
-    // При USB без CDC Serial садится на UART0 → оба усилителя молчат.
-    Serial0.end();
+    // Legacy pin maps may share I2S with UART0; GPIO42 does not.
+    if (RadioConfig::i2sBclk == 43 || RadioConfig::i2sBclk == 44 ||
+        RadioConfig::i2sLrc == 43 || RadioConfig::i2sLrc == 44 ||
+        RadioConfig::i2sDout == 43 || RadioConfig::i2sDout == 44) {
+        Serial0.end();
+    }
 #endif
 }
 
@@ -1791,8 +1835,12 @@ void core0(void* p) {
     nvsLoadMatrixBrightnessTrim(s_matrix_brightness_trim, RadioConfig::matrixModuleCount);
     s_liquid_reference.store(nvsLoadLiquidReference());
     s_tilt_eyes_enabled = nvsLoadTiltEyes();
+    s_eye_life_options = nvsLoadEyeLife();
+    s_eye_life.seed(esp_random());
     s_wake_on_shake = nvsLoadWakeOnShake();
     s_face_calm_after_ms = uint32_t(nvsLoadCalmMinutes()) * 60000u;
+    s_habit_mode = nvsLoadHabitMode();
+    s_habit_roughness = nvsLoadCharacter().values[5];
     Serial.printf("[Motion] calm after %lu min (0=never)\n", (unsigned long)(s_face_calm_after_ms / 60000u));
     Serial.printf("[Motion] wake on shake %s\n", s_wake_on_shake ? "ON" : "OFF");
     Serial.printf("[Radio] stations: %u built-in + %u NVS = %u total\n",
@@ -1813,8 +1861,7 @@ void core0(void* p) {
         }
         delay(matrixPreDelay);
     }
-    // Глобальный MAX7219 в GyverMAX7219 уже вызывает begin() в конструкторе до стабилизации питания —
-    // на холодном старте переинициализируем и «промываем» цепочку.
+    // Initialize both chains only after power settling; retain the cold-start retry.
     const bool matrixColdPowerOn =
         (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_UNDEFINED) && !g_warm_boot_after_mode_switch;
     mtrx.begin();
@@ -1871,6 +1918,7 @@ void core0(void* p) {
     battery_force_sample();
     battery_shutdown_guard_on_sample();
     mpu6050_init();
+    EnvironmentSensor::init();
 
     s_wifi_last_activity_ms = millis();
     if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0 && RadioConfig::wakeAfterSleepAnimMs > 0) {
@@ -1879,11 +1927,23 @@ void core0(void* p) {
     }
     syncWifiWithAudioSilence();
 
-    Serial.printf("Matrix CLK=%u CS=%u DAT=%u, base bright=%u\n", RadioConfig::mtrxClk,
-                  RadioConfig::mtrxCs, RadioConfig::mtrxDat, matrix_get_base_brightness());
+    Serial.printf("Matrix TWO-SIDED-19 CLK=%u DAT=%u mouth=%u/CS%u eyes=%u/CS%u bright=%u\n",
+                  RadioConfig::mtrxClk, RadioConfig::mtrxDat,
+                  RadioConfig::matrixMouthModuleCount, RadioConfig::mtrxCs,
+                  RadioConfig::matrixEyeModuleCount, RadioConfig::mtrxEyesCs, matrix_get_base_brightness());
 
     // ========================= LOOP =========================
     for (;;) {
+        LoopTrace trace("ui", "wifi_connection");
+        if (const uint8_t test = s_matrix_test_request.exchange(0)) {
+            s_matrix_test_mask = test;
+            s_matrix_test_until = millis() + 5000u;
+            matrix_reassert_configuration();
+        }
+        if (s_matrix_test_mask && (int32_t)(millis() - s_matrix_test_until) >= 0) {
+            s_matrix_test_mask = 0;
+            matrix_flush(true);
+        }
         if (wifiConnecting && s_sta_connect_started_ms) {
             if (WiFi.status() == WL_CONNECTED) {
                 wifiConnecting = false;
@@ -1927,6 +1987,7 @@ void core0(void* p) {
             strcmp(g_audio_source, "wifi") == 0 && uint32_t(millis() - s_ap_sta_retry_ms) >= 30000u) {
             wifi_request_sta_reconnect(false, true);
         }
+        trace.step("matrix_registers");
         if (s_matrix_brightness_trim_dirty && matrix_display_ready()) {
             s_matrix_brightness_trim_dirty = false;
             upd_bright();
@@ -1934,15 +1995,18 @@ void core0(void* p) {
         if (matrix_display_ready() && s_matrix_recovery.due(millis())) {
             matrix_reassert_configuration();
         }
+        trace.step("environment");
+        EnvironmentSensor::poll();
+        trace.step("battery");
         battery_update();
         // Also consumes a shutdown decision from a manual gauge sample.
         battery_shutdown_guard_on_sample();
+        trace.step("overlays");
         matrix_tmr.tick();
         {
             uint32_t seconds = 0;
             const bool visible = !matrix_tmr.state() && !pong_active() && !s_mode_pick_active &&
-                !wifiConnecting && !s_pending_change_state_after_wake && !bender_ai_busy() &&
-                bender_ai_face_state() == BenderFaceState::Idle &&
+                !wifiConnecting && !s_pending_change_state_after_wake &&
                 !(strcmp(g_audio_source, "bt") == 0 && bt_audio_needs_pairing_ui()) &&
                 Reminders::countdown(seconds);
             const bool changed = visible != s_countdown_visible || seconds != s_countdown_seconds;
@@ -1998,10 +2062,12 @@ void core0(void* p) {
             s_batt_overlay_prev_chg = chg;
         }
         angry_tmr.tick();
+        trace.step("settings_write");
         memory.tick();
 
+        trace.step("motion");
         const bool shook = mpu6050_poll_shake();
-        if (shook && !pong_active()) {
+        if (shook && !pong_active() && !bender_ai_child_game()) {
             const bool awake = matrix_face_awake();
             if (bender_event_allows_motion_wake(BenderEvent::Shake, awake, s_wake_on_shake)) {
                 // Wake the idle face explicitly, independently of voice/event availability.
@@ -2049,8 +2115,21 @@ void core0(void* p) {
             }
         }
 
-        const bool eb_tick = eb.tick();
-        if (radioState.state || bender_ai_busy() || airplay_playing()) {
+        trace.step("encoder_ptt");
+        const bool physical_tick = eb.tick();
+        static bool child_input_block = false;
+        static uint32_t child_input_since = 0;
+        if (bender_ai_child_game()) {
+            child_input_block = true;
+            child_input_since = millis();
+            if (physical_tick && eb.press()) bender_ai_child_stop();
+        }
+        // Consume the whole stop gesture, including delayed click aggregation.
+        if (child_input_block && eb.pressing()) child_input_since = millis();
+        if (child_input_block && !bender_ai_child_game() && !eb.pressing() &&
+            uint32_t(millis()-child_input_since) > 1000u) child_input_block = false;
+        const bool eb_tick = physical_tick && !child_input_block;
+        if (radioState.state || (bender_ai_busy() && !bender_ai_habit_playing()) || airplay_playing()) {
             s_wifi_last_activity_ms = millis();
         } else if (eb_tick && (eb.press() || eb.release() || eb.turn())) {
             s_wifi_last_activity_ms = millis();
@@ -2093,6 +2172,19 @@ void core0(void* p) {
             s_bt_forget_pair_hold_ready = true;
         }
 
+        trace.step("render");
+        // Visual animation only: it neither wakes the AI nor postpones sleep.
+        // Update even while another face/game owns the display, so scenes never
+        // resume half way through after a conversation or an interaction.
+        const uint32_t eye_now = millis();
+        const bool eye_awake = matrix_face_awake();
+        const bool eye_allowed = !bender_ai_busy() && bender_ai_face_state() == BenderFaceState::Idle &&
+            !bender_face_recent(eye_now, s_life_face_since, 2200) && !pong_active() &&
+            !s_mode_pick_active && !show_wake_after_sleep_anim && !wifiConnecting &&
+            !angry_tmr.state() && !eb.pressing();
+        s_eye_life_frame = s_eye_life.step(eye_now, eye_awake, eye_allowed,
+            !radioState.state && !airplay_playing() && !bender_ai_awake(),
+            eye_now-s_face_last_live_ms, s_face_calm_after_ms, s_eye_life_options);
         if (matrix_display_ready()) {
             if (strcmp(g_audio_source, "bt") == 0) {
                 const uint8_t r = bt_audio_take_remote_ui_request();
@@ -2187,13 +2279,14 @@ void core0(void* p) {
                               ai_face == BenderFaceState::Tired ? "tired" : "idle");
             }
             if (ai_face != BenderFaceState::Idle && !s_mode_pick_active) {
-                s_face_last_live_ms = face_now;
+                if (!bender_ai_habit_playing()) s_face_last_live_ms = face_now;
                 const uint32_t frame_ms = ai_face == BenderFaceState::Speaking
                                               ? RadioConfig::matrixVizTtsRefreshMs : 50u;
                 if (ai_face_changed || uint32_t(face_now - ai_face_frame_ms) >= frame_ms) {
                     ai_face_frame_ms = face_now;
                     upd_bright();
-                    draw_ai_eyes(ai_face, uint32_t(face_now - ai_face_since_ms));
+                    draw_ai_eyes(bender_ai_child_game() ? bender_ai_child_face() : ai_face,
+                                 uint32_t(face_now - ai_face_since_ms));
                     if (!matrix_tmr.state()) {
                         if (ai_face == BenderFaceState::Speaking) {
                             const uint8_t mode = mouth_anim_mode();
@@ -2250,6 +2343,8 @@ void core0(void* p) {
                                 draw_eyeb(1, 1, 3, 3);
                             } else if (draw_tilt_eyes()) {
                                 pulse = 0;
+                            } else if (draw_idle_life_eyes()) {
+                                pulse = 0;
                             } else {
                                 static uint16_t pos;
                                 pos += 15;
@@ -2284,7 +2379,7 @@ void core0(void* p) {
                     if (battery_sad_eyes_wanted()) {
                         draw_battery_sad_eyes_both();
                     } else {
-                        draw_eyes_radio_idle_off();
+                        if (!draw_idle_life_eyes()) draw_eyes_radio_idle_off();
                     }
                     matrix_flush();
                 }
@@ -2343,6 +2438,7 @@ void core0(void* p) {
             }
 
             if (eb_e) {
+                trace.step("encoder_action");
                 static bool station_changed = 0;
 
                 // hasClicks() до turn(): иначе на том же тике поворот уходит в громкость.
@@ -2607,13 +2703,27 @@ void core0(void* p) {
         }
         }
 
+        trace.step("wifi_power");
         syncWifiWithAudioSilence();
 
+        trace.step("idle_events");
+        {
+            const uint32_t now = millis();
+            const bool allowed = !bender_ai_busy() && !bender_ai_awake() &&
+                !radioState.state && !airplay_playing() && !airplay_owns_speaker() &&
+                !pong_active() && !s_mode_pick_active && !wifiConnecting &&
+                !show_wake_after_sleep_anim && !Reminders::hasDue() && radioState.vol > 0 &&
+                strcmp(g_audio_source, "wifi") == 0;
+            const int sound = s_habits.step(now, s_face_last_live_ms, s_face_calm_after_ms,
+                allowed, s_habit_mode, s_habit_roughness, esp_random());
+            if (sound >= 0) bender_ai_event(BenderEvent(uint8_t(BenderEvent::Raspberry) + sound), -1);
+        }
         {
             const bool ap_up = (WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA);
             const bool charging = RadioConfig::chargingDetectEnable && battery_is_charging();
+            // Selecting AirPlay must not prevent idle sleep when playback stops.
             const bool stay_awake =
-                radioState.state || bender_ai_busy() || airplay_playing() || play_mode_is_airplay() ||
+                radioState.state || (bender_ai_busy() && !bender_ai_habit_playing()) || airplay_playing() ||
                     pong_active() ||
                 s_mode_pick_active || wifiConnecting || show_wake_after_sleep_anim || ap_up ||
                 charging || (strcmp(g_audio_source, "bt") == 0 && bt_audio_needs_pairing_ui());

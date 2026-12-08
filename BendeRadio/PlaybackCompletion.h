@@ -3,6 +3,11 @@
 #include <cstdint>
 
 namespace BenderPlayback {
+// PCM can request ownership while the main loop is still opening I2S.
+// Once opening/ownership exists that request is already being fulfilled.
+constexpr bool needsSpeaker(bool requested, bool ownsSpeaker, bool taking) {
+    return requested && !ownsSpeaker && !taking;
+}
 // Completion must not depend on the speaker task's prebuffer/primed state:
 // a temporary underrun can unprime it before response.done arrives.
 struct State {

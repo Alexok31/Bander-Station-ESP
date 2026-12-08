@@ -40,6 +40,11 @@ static esp_err_t s_charge_last_error = ESP_OK;
 static uint32_t s_charge_ok_reads, s_charge_error_reads, s_charge_high_reads;
 static uint16_t s_charge_last_mv, s_charge_peak_mv, s_charge_peak_raw;
 
+ChargeDiagnostic battery_charge_diagnostic() {
+    return {s_charge_last_mv, s_charge_peak_mv, s_charge_ok_reads,
+            s_charge_error_reads, s_charge_high_reads};
+}
+
 static esp_err_t charging_adc_init() {
     if (s_charge_adc && s_charge_cali) return ESP_OK;
     adc_unit_t unit;

@@ -25,6 +25,7 @@ bool add(uint16_t minutes, const char* text, uint32_t* id = nullptr);
 bool addSeconds(uint32_t seconds, const char* text, uint32_t* id = nullptr);
 bool addDaily(uint8_t hour, uint8_t minute, const char* text, uint32_t* id = nullptr);
 bool cancel(uint32_t id);
+bool cancelTimer(uint32_t id); // Relative timers only; never removes daily plans.
 bool complete(uint32_t id);
 size_t list(Item* out, size_t count);
 bool active();

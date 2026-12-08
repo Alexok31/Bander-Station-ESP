@@ -17,7 +17,7 @@ class RadioConfig {
 
     // Плата Bender V3 (ESP32-S3-N16R8): I2S → два MAX98357A (L+R). Пины как myoptions.h / bender.cpp.
     static constexpr uint8_t i2sDout = 21;
-    static constexpr uint8_t i2sBclk = 44;
+    static constexpr uint8_t i2sBclk = 42;  // BCLK moved off UART0 RX (GPIO44).
     static constexpr uint8_t i2sLrc = 2;
     // Как yoRadio: MUTE_PIN=41, MUTE_VAL=HIGH когда плеер остановлен; при play — !MUTE_VAL.
     // false снова «всегда unmute» (хуже для щелчков на SD).
@@ -67,11 +67,14 @@ class RadioConfig {
     // В core0 noise gate: для BT сравниваем g_pcm_level_adc с data.trsh * percent / 100 (меньше % — раньше «открывается» рот).
     static constexpr uint8_t btPcmNoiseGateTrshPercent = 50;
 
-    // MAX7219×5: CLK / DIN / CS как в bender.cpp (15=CS, 17=DIN, 16=CLK)
+    // TWO-SIDED-19: shared CLK/DIN, independent MAX7219 mouth and eye chains.
     static constexpr uint8_t mtrxClk = 16;
     static constexpr uint8_t mtrxCs = 15;
+    static constexpr uint8_t mtrxEyesCs = 18;
     static constexpr uint8_t mtrxDat = 17;
-    static constexpr uint8_t matrixModuleCount = 5;
+    static constexpr uint8_t matrixMouthModuleCount = 3;
+    static constexpr uint8_t matrixEyeModuleCount = 2;
+    static constexpr uint8_t matrixModuleCount = matrixMouthModuleCount + matrixEyeModuleCount;
     static constexpr uint8_t matrixBrightnessDefaultBase = 8;
     // Единый предел для покоя, радио и AI: без переключения яркости 8 -> 4.
     static constexpr uint8_t matrixBrightnessWhenPlayingCap = 8;
@@ -94,7 +97,7 @@ class RadioConfig {
     static constexpr uint8_t encS2 = 5;
     static constexpr uint8_t encBtn = 6;
     // Pololu Mini Pushbutton Power Switch: импульс HIGH на OFF рвёт питание понижайки.
-    // Включение — железом (энкодер → PNP → ON). 255 = не использовать.
+    // TWO-SIDED-19: button -> diode -> Pololu A; GPIO7 -> 2.2k -> OFF. 255 = disabled.
     static constexpr uint8_t pololuOffPin = 7;
     static constexpr uint16_t pololuOffPulseMs = 200;
     // 5 — % АКБ; 6 — SoftAP; 7 — меню игр; 8 — сон; 9 — restart.

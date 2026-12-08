@@ -14,6 +14,7 @@
 #include "BenderAi.h"
 #include "Reminders.h"
 #include "AirPlay.h"
+#include "LoopTrace.h"
 
 TaskHandle_t Task0;
 
@@ -164,7 +165,7 @@ void setup() {
                   (int)esp_reset_reason());
     Serial.printf("Free heap: %u  PSRAM: %u\n", (unsigned)ESP.getFreeHeap(),
                   (unsigned)ESP.getFreePsram());
-    Serial.println(F("REQUIRED: USB CDC On Boot = Enabled (BCLK=GPIO44 clashes UART0 RX)"));
+    Serial.println(F("USB CDC On Boot = Enabled; I2S BCLK=GPIO42"));
     Serial.println(F("Listen: POWER 5V, USB optional only with CDC"));
     Reminders::begin();
 
@@ -247,6 +248,7 @@ void setup() {
 }
 
 void loop() {
+    LoopTrace trace("main", "bluetooth");
     if (strcmp(g_audio_source, "bt") == 0) {
         bt_audio_tick();
         if (!radioState.state || radioState.vol <= 0 || bt_audio_needs_pairing_ui()) {
@@ -256,6 +258,7 @@ void loop() {
         return;
     }
 
+    trace.step("web");
     if (!airplay_owns_speaker()) {
         webUiLoop();
     } else {
@@ -265,24 +268,27 @@ void loop() {
             webUiLoop();
         }
     }
+    trace.step("ai");
     bender_ai_tick();
+    trace.step("airplay");
     airplay_tick();
+    trace.step("wifi_power");
     // Не блокувати радіо, поки Bender лише чекає WS/LLM. I2S0 зайнятий лише коли
     // owns_speaker — інакше стрім ніколи не reconnect після фрази.
     if (bender_ai_owns_speaker() || airplay_owns_speaker()) {
-        WiFi.setSleep(false);
-        esp_wifi_set_ps(WIFI_PS_NONE);
-        wifi_touch_activity();
+        // AirPlay may retain I2S on pause. Ownership alone is not user activity.
+        if ((bender_ai_owns_speaker() && !bender_ai_habit_playing()) || airplay_playing())
+            wifi_touch_activity();
+        syncWifiWithAudioSilence();
         delay(1);
         return;
     }
 
     // Пока играет — Wi‑Fi без modem sleep (иначе то тише/то громче, то срыв буфера).
     if (radioState.state) {
-        WiFi.setSleep(false);
-        esp_wifi_set_ps(WIFI_PS_NONE);
         wifi_touch_activity();
-        // Только снять UART0 с GPIO44. НЕ вызывать setPinout в цикле — в yoRadio его нет,
+        syncWifiWithAudioSilence();
+        // Legacy UART0/I2S guard (no-op with BCLK=42). НЕ вызывать setPinout в цикле,
         // а повторный setPinout рвёт I2S DMA → «пшики» даже на низкой громкости.
         static uint32_t s_uart0_guard_ms = 0;
         if ((uint32_t)(millis() - s_uart0_guard_ms) > 5000u) {
@@ -291,6 +297,7 @@ void loop() {
         }
     }
 
+    trace.step("radio_audio");
     audio.loop();
     audio.loop();
     audio.loop();
@@ -312,6 +319,7 @@ void loop() {
         s_stream_dead_ms = 0;
     }
 
+    trace.step("radio_connect");
     if (reconnect) {
         const char* host = reconnect;
         reconnect = nullptr;
@@ -328,8 +336,8 @@ void loop() {
             apply_output_volume();
             syncWifiWithAudioSilence();
         } else {
-            WiFi.setSleep(false);
-            esp_wifi_set_ps(WIFI_PS_NONE);
+            wifi_touch_activity();
+            syncWifiWithAudioSilence();
             audio.setVolume(0);
 
             if (audio.isRunning()) {

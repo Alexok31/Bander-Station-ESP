@@ -32,6 +32,11 @@ bool bender_ai_busy();
 bool bender_ai_recording();
 bool bender_ai_owns_speaker();
 bool bender_ai_tts_playing();
+bool bender_ai_habit_playing();
+uint8_t bender_ai_child_game(); // 0 off; 1 peekaboo, 2 animals, 3 clap
+bool bender_ai_child_start(uint8_t game);
+void bender_ai_child_stop();
+BenderFaceState bender_ai_child_face();
 BenderFaceState bender_ai_face_state();
 bool bender_ai_favorite_station(int station);
 bool bender_ai_event_voice_enabled();

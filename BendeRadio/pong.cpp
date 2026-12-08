@@ -1,14 +1,14 @@
 #include "pong.h"
 
 #include <Arduino.h>
-#include <GyverMAX7219.h>
+#include "FaceMatrix.h"
 #include <Preferences.h>
 #include <cstring>
 
 #include "ArcadeGames.h"
 #include "RadioConfig.h"
 
-extern MAX7219<5, 1, RadioConfig::mtrxCs, RadioConfig::mtrxDat, RadioConfig::mtrxClk> mtrx;
+extern FaceMatrix mtrx;
 
 namespace {
 constexpr uint8_t width = RadioConfig::analyzWidth;

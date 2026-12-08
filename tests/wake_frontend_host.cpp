@@ -4,8 +4,10 @@
 #include <cassert>
 int main(int argc,char** argv) {
     WakeDecision::Cadence cadence;
-    for(int i=0;i<20;++i)assert(cadence.advance()==bool(i%2));
-    assert(!cadence.advance());cadence.reset();assert(!cadence.advance());assert(cadence.advance());
+    constexpr auto steps=WakeDecision::intervalMs/WakeDecision::featureStepMs;
+    for(unsigned i=0;i<steps*5;++i)assert(cadence.advance()==(i%steps==steps-1));
+    assert(!cadence.advance());cadence.reset();
+    for(unsigned i=0;i<steps;++i)assert(cadence.advance()==(i==steps-1));
     WakeDecision::Trigger trigger;
     assert(!trigger.step(.5f));assert(trigger.step(.5f));
     for(unsigned i=0;i<WakeDecision::refractoryMs/WakeDecision::intervalMs;++i)assert(!trigger.step(1.f));

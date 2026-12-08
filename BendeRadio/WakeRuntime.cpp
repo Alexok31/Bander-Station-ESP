@@ -63,8 +63,8 @@ void worker(void*) {
        fabsf(input->params.scale-WakeModelData::inputScale)>1e-8f) {fail(3);vTaskSuspend(nullptr);}
     frontend->reset();
     { StatsGuard guard; stats.ready=true; stats.arenaBytes=interpreter.arena_used_bytes(); }
-    Serial.printf("[Wake] ready model=v7 runtime=9 threshold=%.2f hop=%ums confirm=%u arena=%u heap=%u\n",
-        WakeModelData::threshold,unsigned(WakeDecision::intervalMs),unsigned(WakeDecision::confirmations),
+    Serial.printf("[Wake] ready model=v7 runtime=%u threshold=%.2f hop=%ums confirm=%u arena=%u heap=%u\n",
+        unsigned(runtimeVersion),WakeModelData::threshold,unsigned(WakeDecision::intervalMs),unsigned(WakeDecision::confirmations),
         unsigned(interpreter.arena_used_bytes()),unsigned(ESP.getFreeHeap()));
     WakeDecision::Trigger trigger;
     WakeDecision::Cadence cadence;

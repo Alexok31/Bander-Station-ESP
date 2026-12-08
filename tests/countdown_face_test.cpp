@@ -13,8 +13,11 @@ constexpr bool countdownFits() {
             pixels[x][y] = true;
             ++count;
         });
-        if (!valid || count <= 20 || !pixels[seconds >= 3600 ? 14 : 10][2] ||
-            !pixels[seconds >= 3600 ? 14 : 10][4] || pixels[0][1] != (seconds >= 3600)) return false;
+        const unsigned colon = seconds >= 3600 ? 14 : 11;
+        if (!valid || count <= 20 || !pixels[colon][2] ||
+            !pixels[colon][4] || pixels[0][1] != (seconds >= 3600)) return false;
+        for (unsigned y = 0; y < 8; ++y)
+            if (pixels[colon - 1][y] || pixels[colon + 1][y]) return false;
     }
     return true;
 }

@@ -57,17 +57,25 @@ details{border:1px solid var(--line);border-radius:16px;background:var(--panel);
 </div>
 </section>
 <section id="panel-settings" data-panel="settings" aria-labelledby="settings-title" hidden>
+<div class="card" style="margin-bottom:22px" id="child-games"><p class="eyebrow">Играем вместе</p><h2>Бендер и Миша</h2><p class="hint">Короткие игры на украинском: Бендер показывает, делает паузу и продолжает. Отвечать словами не нужно. Работают без AI-сервера.</p>
+<div class="preset-grid" style="margin-top:16px"><button class="btn" type="button" data-child="1">Ку-ку</button><button class="btn" type="button" data-child="2">Зверушки</button><button class="btn" type="button" data-child="3">Ладушки</button><button class="btn secondary" type="button" data-child="0">Остановить</button></div>
+<p id="child-status" class="hint" role="status" aria-live="polite">Выбери игру. Каждая заканчивается сама примерно через полминуты.</p><p class="hint">Во время игры микрофон, взрослые реплики и случайные звуки отключены. Громкость ограничена; любой нажим на энкодер останавливает игру. Играйте вместе со взрослым, поставив колонку устойчиво. После завершения возвращается обычный режим.</p></div>
 <div class="page-title"><p class="eyebrow">02 / Всё под контролем</p><h1 id="settings-title">Как тебе удобно.</h1><p class="intro">Пробуждение, свет, подключения и модель Бендера. У каждой группы — своё сохранение.</p></div>
 <details open><summary><span class="group-number">01</span><div><h2>Поведение и покой</h2><div class="sub">Тряска, пробуждение и время до сна</div></div><span class="chevron" aria-hidden="true">⌄</span></summary>
 <form class="details-body" method="post" action="/save" data-save-form><input type="hidden" name="section" value="behavior"><input type="hidden" name="motion_settings" value="1">
 <div class="switch-row"><div class="switch-copy"><label for="wake_on_shake">Будить тряской</label><p class="hint">Встряхни — и Бендер откроет глаза.</p></div><input class="switch" id="wake_on_shake" name="wake_on_shake" type="checkbox" value="1" {{WAKE_CHECKED}}></div>
 <hr class="rule"><div class="field"><div class="field-heading"><label for="shake_delta">Чувствительность тряски</label><output id="shake_value" for="shake_delta">{{SHAKE}}</output></div><input type="range" id="shake_delta" name="shake_delta" min="{{SHAKE_MIN}}" max="{{SHAKE_MAX}}" step="{{SHAKE_STEP}}" value="{{SHAKE}}"><div class="range-labels"><span>Чувствительнее</span><span>Сильнее встряхнуть</span></div><p class="hint">Меньше число — выше чувствительность. Если реагирует на басы, увеличь порог.</p><button class="btn secondary small" id="reset-shake" data-default="{{SHAKE_DEFAULT}}" type="button" style="margin-top:14px">Вернуть {{SHAKE_DEFAULT}}</button></div>
 <div class="field"><label for="calm_minutes">Время до покоя</label><select id="calm_minutes" name="calm_minutes">{{CALM_OPTIONS}}</select><p class="hint">«Не засыпать» отключает автоматический покой и выключение по бездействию.</p></div>
+<div class="field"><label for="habit_mode">Звуковые привычки</label><select id="habit_mode" name="habit_mode">{{HABIT_OPTIONS}}</select><p class="hint">Отрыжка, свист и «Поцілуй мій…» звучат автоматически, пока Бендер бодрствует и свободен, а также один раз перед покоем. Не повторяются подряд и не перебивают музыку или разговор.</p></div>
+<div class="actions"><button class="btn secondary small" type="button" data-habit="0">Отрыжка</button><button class="btn secondary small" type="button" data-habit="1">Свист</button><button class="btn secondary small" type="button" data-habit="4">Поцілуй мій…</button></div><p id="habit-status" class="hint" role="status" aria-live="polite">Кнопки позволяют прослушать те же записи, которые Бендер воспроизводит сам.</p>
 <div class="actions"><p>Сохранение перезапустит колонку.</p><button class="btn" type="submit">Сохранить поведение</button></div></form></details>
 <details><summary><span class="group-number">02</span><div><h2>Глаза и рот</h2><div class="sub">Яркость каждого модуля</div></div><span class="chevron" aria-hidden="true">⌄</span></summary>
 <form class="details-body" method="post" action="/save" data-save-form id="display-form"><input type="hidden" name="section" value="display"><p class="hint">Подстрой модули кнопками −/+. Яркость меняется сразу; «Сохранить» оставит её после перезапуска.</p>
 {{MATRIX_CONTROLS}}
 <input type="hidden" name="eye_motion_settings" value="1">
+<input type="hidden" name="eye_life_settings" value="1">
+<div class="switch-row"><div class="switch-copy"><label for="eye_sleep">Сонная мимика</label><p class="hint">Перед покоем веки тяжелеют, моргание замедляется. При пробуждении глаза открываются по очереди. На обращение Бендер сразу переключается в слушание.</p></div><input class="switch" id="eye_sleep" name="eye_sleep" type="checkbox" value="1" {{EYE_SLEEP_CHECKED}}></div>
+<div class="switch-row"><div class="switch-copy"><label for="eye_idle">Маленькие сценки глазами</label><p class="hint">Когда свободен, изредка оглядывается, следит за воображаемой мухой или подозрительно косится. Без звуков. Разговор и игры всегда важнее.</p></div><input class="switch" id="eye_idle" name="eye_idle" type="checkbox" value="1" {{EYE_IDLE_CHECKED}}></div>
 <div class="switch-row"><div class="switch-copy"><label for="tilt_eyes">Глаза реагируют на наклон</label><p class="hint">Взгляд следует за наклоном, при сильном наклоне Бендер прищуривается. Во время разговора и игр остаётся обычная мимика.</p></div><input class="switch" id="tilt_eyes" name="tilt_eyes" type="checkbox" value="1" {{TILT_EYES_CHECKED}}></div>
 <button class="btn secondary small" type="button" id="start-calib">Начать с минимальной яркости</button><p class="calib-status" id="calib-status" role="status" aria-live="polite"></p>
 <div class="actions"><p>Сохранение перезапустит колонку.</p><button class="btn" type="submit">Сохранить настройки</button></div></form>
@@ -102,6 +110,9 @@ details{border:1px solid var(--line);border-radius:16px;background:var(--panel);
 <option value="auto">Как в config.json</option><option value="grok-4.3">Grok 4.3</option><option value="claude-sonnet-5-5">Claude Sonnet 5.5</option><option value="claude-haiku-5-5">Claude Haiku 5.5</option><option value="gpt-6-luna">GPT-6 Luna</option>
 </select><p class="hint">Выбор сохраняется в памяти колонки и действует после перезагрузки. Для каждой модели на ПК нужен ключ её сервиса.</p></div>
 <div class="actions"><p id="debug-model-status" role="status">Текущая модель загружена.</p><button class="btn" id="save-model" type="button">Сохранить модель</button></div>
+<hr class="rule"><h3>Распознавание речи</h3>
+<div class="field"><label for="asr-backend">Голос в текст</label><select id="asr-backend"><option value="whisper">Whisper — текущий</option><option value="parakeet">Parakeet V3 — экспериментальный</option></select><p class="hint">Применяется к следующему вопросу и сохраняется после выключения. Проверяй голосом: пробная текстовая реплика распознавание не использует. При ошибке Parakeet сервер использует Whisper и пишет причину в консоль.</p></div>
+<div class="actions"><p id="asr-status" role="status"></p><button class="btn" id="save-asr" type="button">Сохранить распознавание</button></div>
 <hr class="rule"><h3>Пробная реплика</h3>
 <p class="hint">Те же ситуации, что в разделе «Характер». Ползунки можно <a href="#character">подстроить там</a>; сохранять характер ради пробы не нужно.</p>
 <div class="field"><label for="debug-scenario">Ситуация</label><select id="debug-scenario"></select></div>
@@ -164,7 +175,7 @@ details{border:1px solid var(--line);border-radius:16px;background:var(--panel);
 </section>
 <section id="panel-status" data-panel="status" aria-labelledby="status-title" hidden>
 <div class="page-title"><p class="eyebrow">05 / Прямо сейчас</p><h1 id="status-title">Как дела у Бендера.</h1><p class="intro">Состояние сети, звука и голосового вызова обновляется автоматически.</p></div>
-<div class="stack"><div class="card"><div class="section-head"><h2>Текущее состояние</h2><span class="tag" id="live-refresh">Загрузка…</span></div><div class="live-grid"><div class="live-item"><span>Режим и музыка</span><strong id="live-music">—</strong></div><div class="live-item"><span>Wi-Fi</span><strong id="live-wifi">—</strong></div><div class="live-item"><span>Батарея</span><strong id="live-battery">—</strong></div><div class="live-item"><span>AI сервер</span><strong id="live-server">—</strong></div><div class="live-item"><span>Голосовой вызов</span><strong id="live-wake">—</strong></div><div class="live-item"><span>Лицо и ожидание</span><strong id="live-face">—</strong></div></div></div><div class="card"><h2>Почему он может молчать</h2><p id="live-explanation">Проверяю…</p><hr class="rule"><p class="hint" id="live-error">Последних ошибок пока нет.</p><p class="hint" id="live-heap"></p></div></div>
+<div class="stack"><div class="card"><div class="section-head"><h2>Текущее состояние</h2><span class="tag" id="live-refresh">Загрузка…</span></div><div class="live-grid"><div class="live-item"><span>Режим и музыка</span><strong id="live-music">—</strong></div><div class="live-item"><span>Wi-Fi</span><strong id="live-wifi">—</strong></div><div class="live-item"><span>Батарея</span><strong id="live-battery">—</strong></div><div class="live-item"><span>Температура и влажность</span><strong id="live-environment">—</strong></div><div class="live-item"><span>AI сервер</span><strong id="live-server">—</strong></div><div class="live-item"><span>Голосовой вызов</span><strong id="live-wake">—</strong></div><div class="live-item"><span>Лицо и ожидание</span><strong id="live-face">—</strong></div></div></div><div class="card"><h2>Почему он может молчать</h2><p id="live-explanation">Проверяю…</p><hr class="rule"><p class="hint" id="live-error">Последних ошибок пока нет.</p><p class="hint" id="live-heap"></p></div></div>
 </section>
 <footer class="footer"><span>BENDER STATION</span><span>Сделан, чтобы быть рядом.</span></footer>
 </main>
@@ -315,6 +326,8 @@ async function loadLiveStatus(){
   put('live-refresh','Обновлено сейчас');put('live-music',s.mode+' · '+(s.music?'играет':'пауза')+' · громкость '+s.volume);
   put('live-wifi',s.wifi?'Подключён · '+s.ip+' · '+s.rssi+' dBm':s.wifi_searching?'Ищет сеть · точка доступа '+(s.ap?'включена':'выключена'):'Нет сети · точка доступа '+(s.ap?'включена':'выключена'));
   put('live-battery',s.battery_ready?s.battery_percent+'% · '+(s.battery_mv/1000).toFixed(2)+' В · '+(s.charging?'заряжается':'без зарядки'):'Ожидание замера');
+  const room=s.environment;
+  put('live-environment',room&&room.available?Number(room.temperature_c).toFixed(1)+' °C · '+Number(room.humidity_pct).toFixed(1)+'%':'Нет свежих данных датчика');
   put('live-server',s.ai_session?'Сессия готова':s.ai_connecting?'Подключается':s.ai_socket?'Соединение открыто':s.wifi?'Ожидает обращения':'Нет сети');
   put('live-wake',!s.wake_enabled?'Выключен':s.wake_error?'Ошибка модели '+s.wake_error:s.wake_listening?'Слушает ключевую фразу':s.wake_ready?'Готов, но сейчас не слушает':'Модель загружается');
   const face={idle:'спокоен',listening:'слушает',thinking:'думает',speaking:'говорит',error:'ошибка',pleased:'доволен',curious:'заинтересован',tired:'устал',annoyed:'раздражён'};
@@ -352,6 +365,16 @@ const debugQuestion=document.getElementById('debug-question');
 const debugScenario=document.getElementById('debug-scenario');
 let modelBusy=false;
 let savedModel='{{LLM_MODEL}}';
+const asrSelect=document.getElementById('asr-backend'),asrSave=document.getElementById('save-asr'),asrStatus=document.getElementById('asr-status');
+let savedAsr='{{ASR_BACKEND}}';asrSelect.value=savedAsr;asrSave.disabled=true;
+asrStatus.textContent='Сохранено: '+asrSelect.selectedOptions[0].textContent;
+asrSelect.addEventListener('change',()=>{asrSave.disabled=asrSelect.value===savedAsr;asrStatus.textContent=asrSave.disabled?'Выбор сохранён.':'Нажми «Сохранить распознавание».';});
+asrSave.addEventListener('click',async()=>{
+ asrSave.disabled=true;asrSelect.disabled=true;asrStatus.textContent='Сохраняю…';
+ try{const response=await fetch('/settings/asr',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({backend:asrSelect.value})});
+ if(!response.ok)throw new Error(await response.text());const result=await response.json();savedAsr=result.backend;asrSelect.value=savedAsr;asrStatus.textContent='Сохранено. Применится к следующему голосовому вопросу.';
+ }catch(error){asrStatus.textContent='Ошибка: '+error.message;}finally{asrSelect.disabled=false;asrSave.disabled=asrSelect.value===savedAsr;}
+});
 debugModel.value=savedModel;
 function modelName(value){return Array.from(debugModel.options).find(o=>o.value===value)?.textContent||value;}
 function modelPending(){return debugModel.value!==savedModel;}
@@ -466,6 +489,11 @@ function queueCalib(){clearTimeout(calibTimer);calibTimer=setTimeout(postCalib,1
 document.querySelectorAll('[data-matrix]').forEach(b=>b.addEventListener('click',()=>{const i=Number(b.dataset.matrix);setV(i,getV(i)+Number(b.dataset.delta));queueCalib();}));
 document.getElementById('start-calib').addEventListener('click',()=>{for(let i=0;i<5;i++)setV(i,0);queueCalib();});
 document.querySelectorAll('[data-save-form]').forEach(f=>f.addEventListener('submit',()=>{leaving=true;clearTimeout(calibTimer);f.querySelector('button[type=submit]').textContent='Сохраняю…';}));
+document.querySelectorAll('[data-habit]').forEach(button=>button.addEventListener('click',async()=>{const buttons=document.querySelectorAll('[data-habit]');buttons.forEach(b=>b.disabled=true);const status=document.getElementById('habit-status');try{const response=await fetch('/habits/play',{method:'POST',body:new URLSearchParams({sound:button.dataset.habit}),signal:AbortSignal.timeout(5000)});status.textContent=await response.text();}catch(e){status.textContent='Не удалось связаться с колонкой.';}finally{buttons.forEach(b=>b.disabled=false);}}));
+let childPoll=null;
+async function pollChildGame(){try{const r=await fetch('/child/status',{signal:AbortSignal.timeout(4000)});if(!r.ok)return;const s=await r.json();document.querySelectorAll('[data-child]:not([data-child="0"])').forEach(b=>b.disabled=!!s.game);if(s.game){document.getElementById('child-status').textContent='Игра: '+['','Ку-ку','Зверушки','Ладушки'][s.game]+'. Микрофон выключен.';if(!childPoll)childPoll=setInterval(pollChildGame,2000);}else if(childPoll){clearInterval(childPoll);childPoll=null;document.getElementById('child-status').textContent='Игра завершена. Бендер вернулся в обычный режим.';}}catch(e){document.getElementById('child-status').textContent='Нет связи с колонкой. Игру можно остановить энкодером.';if(childPoll){clearInterval(childPoll);childPoll=null;}}}
+document.querySelectorAll('[data-child]').forEach(button=>button.addEventListener('click',async()=>{button.disabled=true;try{const r=await fetch('/child/play',{method:'POST',body:new URLSearchParams({game:button.dataset.child}),signal:AbortSignal.timeout(5000)});document.getElementById('child-status').textContent=await r.text();if(r.ok){if(!childPoll)childPoll=setInterval(pollChildGame,2000);}}catch(e){document.getElementById('child-status').textContent='Не удалось связаться с колонкой. Нажми энкодер, чтобы остановить игру.';}finally{button.disabled=false;}}));
+pollChildGame();
 </script>
 </body>
 </html>

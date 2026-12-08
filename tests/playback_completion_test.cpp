@@ -4,6 +4,11 @@
 
 using BenderPlayback::readyToRelease;
 int main() {
+    // Late ownership requests cannot keep a completed reply thinking forever.
+    static_assert(BenderPlayback::needsSpeaker(true, false, false));
+    static_assert(!BenderPlayback::needsSpeaker(true, false, true));
+    static_assert(!BenderPlayback::needsSpeaker(true, true, false));
+    static_assert(!BenderPlayback::needsSpeaker(false, false, false));
     // Replay the deadlock: underrun unprimes the worker at t=450, before
     // response.done/input freshness expires. Main-loop completion must still fire.
     BenderPlayback::State s{true,false,false,true,true,false,false,0,450,100,100};
@@ -31,6 +36,14 @@ int main() {
     s.ownsSpeaker=false;assert(!readyToRelease(s));s.ownsSpeaker=true;
     // A valid text-only/empty response also releases the speaker.
     s.lastInputMs=s.lastOutputMs=0;assert(readyToRelease(s));
+    // Reproduce a PCM ownership request posted during takeSpeaker's delay.
+    // Even with that request still set, an owned, drained reply must complete.
+    s.waiting = BenderPlayback::needsSpeaker(true, s.ownsSpeaker, s.taking);
+    assert(readyToRelease(s));
+    s.ownsSpeaker=false;
+    s.waiting = BenderPlayback::needsSpeaker(true, s.ownsSpeaker, s.taking);
+    assert(s.waiting && !readyToRelease(s));
+    s.ownsSpeaker=true;s.waiting=false;
     // millis rollover must not wedge the speaker or release its DMA tail early.
     s.lastInputMs=UINT32_MAX-900;s.lastOutputMs=UINT32_MAX-100;s.now=200;
     assert(!readyToRelease(s));s.now=250;assert(readyToRelease(s));

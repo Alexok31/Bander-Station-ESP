@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 namespace WakeRuntime {
+constexpr uint8_t runtimeVersion = 10;
 // Worker only detects. The existing AI task consumes a fresh hit in voice mode.
 struct Status {
     bool enabled, listening, ready;

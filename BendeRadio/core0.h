@@ -30,8 +30,9 @@ void audio_hw_init(bool log_serial = false);
 void apply_output_volume();
 void matrix_show_volume(int8_t vol);
 bool matrix_face_is_awake();
+void matrix_request_test(uint8_t mask); // bit0 mouth, bit1 eyes; five seconds on UI core
 void amp_force_mute();
-// ESP32-S3: UART0 по умолчанию на 43/44, у нас BCLK=44 — без этого при USB динамик молчит.
+// Release UART0 only when the configured I2S pins overlap GPIO43/44.
 void free_uart0_from_i2s_pins();
 const char* station_url_for_current();
 void anim_search();

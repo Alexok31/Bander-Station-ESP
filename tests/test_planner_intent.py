@@ -11,6 +11,29 @@ from uk_time import duration_after_through
 
 
 class PlannerIntentTest(unittest.TestCase):
+    def test_cancel_timer_commands_and_negations(self):
+        for phrase in ("Отмени таймер", "Скасуй таймер", "Удали таймер, пожалуйста"):
+            self.assertEqual(planner_intent.direct_cancel(phrase)["scope"], "nearest")
+        for phrase in ("Отмени все таймеры", "Скасуй усі таймери"):
+            self.assertEqual(planner_intent.direct_cancel(phrase)["scope"], "all")
+        for phrase in ("Не отменяй таймер", "Как отменить таймер?", "Если отменить таймер, что будет?"):
+            self.assertIsNone(planner_intent.direct_cancel(phrase))
+
+    def test_cancellation_uses_device_ids_and_preserves_daily_plans(self):
+        reminders = [{"id": 1, "daily": True, "remaining_seconds": 1, "text": "вода"},
+                     {"id": 0x80000001, "daily": False, "remaining_seconds": 180, "text": "чай"},
+                     {"id": 0x80000002, "daily": False, "remaining_seconds": 30, "text": "плита"}]
+        for scope, task, ids in (("nearest", "", [0x80000002]),
+                                 ("all", "", [0x80000001, 0x80000002]),
+                                 ("named", "чай", [0x80000001])):
+            intent = planner_intent.parse(json.dumps({"kind": "cancel", "scope": scope, "text": task}))
+            self.assertEqual(planner_intent.cancel_command(intent, reminders)[:2],
+                             ("timer.cancel", {"ids": ids}))
+        for entries in (None, [], reminders[:1], [{"daily": False, "text": "old firmware"}]):
+            self.assertIsNone(planner_intent.cancel_command({"scope": "nearest"}, entries)[0])
+        self.assertIsNone(planner_intent.cancel_command({"scope": "named", "text": "кофе"}, reminders)[0])
+        self.assertIsNone(planner_intent.parse('{"kind":"cancel","scope":"named","text":""}'))
+
     def test_spoken_duration_uses_feminine_numbers_and_correct_endings(self):
         cases = {
             1: 'одну секунду', 2: 'дві секунди', 5: "п'ять секунд",

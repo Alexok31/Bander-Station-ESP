@@ -58,6 +58,18 @@ int main() {
     endpoint.reset();
     for(int i=0;i<50;++i){noise(i<15?4000:500);endpoint.observeBackground(background,240);}
     endpoint.finishCalibration();assert(endpoint.noise()==500);
+    // Immediate next question keeps the calibrated room floor. It must not be
+    // discarded or become the new background; previous phrase state is cleared.
+    endpoint.resetForFollowup(1000);
+    assert(endpoint.noise()==500 && endpoint.threshold()==1250);
+    assert(!endpoint.heardSpeech() && endpoint.elapsedMs()==0 && endpoint.voicedMs()==0);
+    for(int i=0;i<30;++i)assert(endpoint.push(loud,240)==WakeVoice::Continue);
+    assert(endpoint.heardSpeech());
+    for(int i=0;i<39;++i)assert(endpoint.push(quiet,240)==WakeVoice::Continue);
+    assert(endpoint.push(quiet,240)==WakeVoice::Finish);
+    endpoint.resetForFollowup(1000);
+    for(int i=0;i<99;++i)assert(endpoint.push(quiet,240)==WakeVoice::Continue);
+    assert(endpoint.push(quiet,240)==WakeVoice::Cancel);
     // Long follow-up window does not shorten the question's own 15s budget.
     endpoint.reset(30000);calibrate();
     for(int i=0;i<2000;++i){noise(450);assert(endpoint.push(background,240)==WakeVoice::Continue);}

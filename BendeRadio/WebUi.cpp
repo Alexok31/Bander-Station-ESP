@@ -1,4 +1,5 @@
 #include "WebUi.h"
+#include "EnvironmentSensor.h"
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
@@ -152,6 +153,14 @@ static void sendPage() {
         options += F("</option>");
     }
     const auto character = nvsLoadCharacter();
+    String habitOptions;
+    const uint8_t habitMode = nvsLoadHabitMode();
+    const char* habitLabels[] = {"Выключены", "Редко: 10–20 минут", "Чаще: 3–5 минут"};
+    for (uint8_t i = 0; i < 3; ++i) {
+        habitOptions += "<option value=\"" + String(i) + "\"";
+        if (i == habitMode) habitOptions += " selected";
+        habitOptions += ">" + String(habitLabels[i]) + "</option>";
+    }
     // Template values are escaped before insertion. Only our own controls contain markup.
     const WebUiToken tokens[] = {
         {"CONNECTION_CLASS", online ? "" : "offline"},
@@ -165,14 +174,18 @@ static void sendPage() {
         {"AP_SSID", htmlEscaped(nvsEffectiveApSsid(w))}, {"AI_URL", htmlEscaped(aiUrl)},
         {"WAKE_CHECKED", nvsLoadWakeOnShake() ? "checked" : ""},
         {"TILT_EYES_CHECKED", nvsLoadTiltEyes() ? "checked" : ""},
+        {"EYE_SLEEP_CHECKED", (nvsLoadEyeLife() & 1) ? "checked" : ""},
+        {"EYE_IDLE_CHECKED", (nvsLoadEyeLife() & 2) ? "checked" : ""},
         {"SHAKE", String(nvsLoadShakeThreshold())}, {"SHAKE_MIN", String(BenderBehavior::shakeMin)},
         {"SHAKE_MAX", String(BenderBehavior::shakeMax)}, {"SHAKE_STEP", String(BenderBehavior::shakeStep)},
         {"SHAKE_DEFAULT", String(BenderBehavior::shakeDefault)},
         {"CALM_OPTIONS", options}, {"MATRIX_CONTROLS", matrixControls()},
+        {"HABIT_OPTIONS", habitOptions},
         {"SARCASM", String(character.values[0])}, {"SOCIABILITY", String(character.values[1])},
         {"CURIOSITY", String(character.values[2])}, {"STUBBORNNESS", String(character.values[3])},
         {"WARMTH", String(character.values[4])}, {"ROUGHNESS", String(character.values[5])},
         {"PROFANITY", String(character.values[6])},
+        {"ASR_BACKEND", nvsLoadParakeet() ? "parakeet" : "whisper"},
         {"LLM_MODEL", BenderLlmModel::id(nvsLoadLlmModel())}
     };
     web_send_close_connection();
@@ -214,7 +227,7 @@ static void handleSave() {
     // Validate every requested field before any NVS write. Other sections stay untouched.
     WifiStored current;
     String staSsid, staPass, apSsid, apPass, aiUrl;
-    uint16_t shake = 0, calm = 0;
+    uint16_t shake = 0, calm = 0, habitMode = 0;
     int8_t trim[RadioConfig::matrixModuleCount] = {};
     String parsed[RadioConfig::customStationMaxCount];
     uint8_t count = 0;
@@ -248,6 +261,10 @@ static void handleSave() {
         if (!nvsNormalizeAiWsUrl(aiUrl)) { saveError("Адрес AI сервера должен начинаться с ws:// или wss://"); return; }
     }
     if (scope.behavior) {
+        if (server.hasArg("habit_mode") &&
+            (!BenderBehavior::parseUnsigned(server.arg("habit_mode").c_str(), habitMode) || habitMode > 2)) {
+            saveError("Недопустимая частота звуков"); return;
+        }
         if (!scope.legacy && (!server.hasArg("motion_settings") || !server.hasArg("shake_delta") || !server.hasArg("calm_minutes"))) {
             saveError("Не переданы настройки поведения"); return;
         }
@@ -257,6 +274,12 @@ static void handleSave() {
         }
     }
     if (scope.display) {
+        if (server.hasArg("eye_life_settings") &&
+            !nvsSaveEyeLife((server.arg("eye_sleep") == "1" ? 1u : 0u) |
+                           (server.arg("eye_idle") == "1" ? 2u : 0u))) {
+            server.send(500, "text/plain; charset=utf-8", "Не удалось сохранить мимику глаз.");
+            return;
+        }
         for (uint8_t i = 0; i < RadioConfig::matrixModuleCount; ++i) {
             const String name = String("mbr") + String(i);
             uint16_t value;
@@ -293,6 +316,9 @@ static void handleSave() {
         if (server.hasArg("motion_settings")) nvsSaveWakeOnShake(server.arg("wake_on_shake") == "1");
         if (server.hasArg("shake_delta")) nvsSaveShakeThreshold(shake);
         if (server.hasArg("calm_minutes")) nvsSaveCalmMinutes(uint8_t(calm));
+        if (server.hasArg("habit_mode") && !nvsSaveHabitMode(uint8_t(habitMode))) {
+            server.send(500, "text/plain; charset=utf-8", "Не удалось сохранить частоту звуков"); return;
+        }
     }
     if (scope.display) {
         if (server.hasArg("eye_motion_settings") && !nvsSaveTiltEyes(server.arg("tilt_eyes") == "1")) {
@@ -362,6 +388,22 @@ static void handleDebugModel() {
                 BenderLlmModel::id(nvsLoadLlmModel()) + "\"}");
 }
 
+static void handleAsrBackend() {
+    wifi_touch_activity();
+    web_send_close_connection();
+    server.sendHeader("Cache-Control", "no-store");
+    const String backend = server.arg("backend");
+    if (backend != "whisper" && backend != "parakeet") {
+        server.send(400, "text/plain", "Unknown ASR backend");
+        return;
+    }
+    if (!nvsSaveParakeet(backend == "parakeet")) {
+        server.send(500, "text/plain", "Could not save ASR backend");
+        return;
+    }
+    server.send(200, "application/json", String("{\"backend\":\"") + backend + "\"}");
+}
+
 static void sendJson(const JsonDocument& doc) {
     String body;
     serializeJson(doc, body);
@@ -392,6 +434,33 @@ static void handleLiveStatus() {
     doc["battery_percent"] = battery_percent();
     doc["battery_mv"] = battery_millivolts();
     doc["charging"] = battery_is_charging();
+    const auto room = EnvironmentSensor::reading();
+    JsonObject environment = doc["environment"].to<JsonObject>();
+    environment["available"] = room.available;
+    environment["model"] = room.model;
+    environment["device_id"] = room.deviceId;
+    environment["probe"] = room.probe;
+    environment["i2c_error"] = room.lastI2cError;
+    environment["raw_ids"] = room.rawIds;
+    environment["address"] = 0x40;
+    environment["status"] = room.status;
+    environment["samples"] = room.samples;
+    environment["errors"] = room.errors;
+    environment["age_ms"] = room.ageMs;
+    if (room.available) {
+        environment["temperature_c"] = room.temperatureC;
+        environment["humidity_pct"] = room.humidityPct;
+    }
+    const auto charge = battery_charge_diagnostic();
+    doc["charge_pin_mv"] = charge.last_mv;
+    doc["charge_peak_mv"] = charge.peak_mv;
+    doc["charge_reads"] = charge.reads;
+    doc["charge_errors"] = charge.errors;
+    doc["charge_high_reads"] = charge.high_reads;
+    doc["charge_threshold_mv"] = RadioConfig::chargingDetectMinMv;
+    doc["board"] = "TWO-SIDED-19";
+    doc["mouth_cs"] = RadioConfig::mtrxCs;
+    doc["eyes_cs"] = RadioConfig::mtrxEyesCs;
     doc["eyes_awake"] = matrix_face_is_awake();
     const auto face = bender_ai_face_state();
     doc["face"] = face == BenderFaceState::Listening ? "listening" :
@@ -568,7 +637,7 @@ static void handleWakeDiagnostic() {
     doc["dropped"]=s.dropped; doc["resets"]=s.resets; doc["last_hit_ms"]=s.lastHitMs;
     doc["score"]=s.score; doc["processing_us"]=s.processingUs;
     doc["peak_processing_us"]=s.peakProcessingUs; doc["arena_bytes"]=s.arenaBytes;
-    doc["runtime"]=9; doc["decision_ms"]=WakeDecision::intervalMs;
+    doc["runtime"]=WakeRuntime::runtimeVersion; doc["decision_ms"]=WakeDecision::intervalMs;
     doc["frontend_us"]=s.frontendUs; doc["inference_us"]=s.inferenceUs;
     doc["overruns"]=s.overruns; doc["queue_high_water"]=s.queueHighWater;
     doc["stack_free_bytes"]=s.stackFreeBytes; doc["error"]=s.error;
@@ -680,10 +749,48 @@ void webUiBegin() {
         server.on("/calib", HTTP_POST, handleCalib);
         server.on("/liquid/calibration", HTTP_POST, handleLiquidCalibration);
         server.on("/character/preview", HTTP_POST, handleCharacterPreview);
+        server.on("/habits/play", HTTP_POST, [] {
+            uint16_t sound;
+            if (!server.hasArg("sound") || !BenderBehavior::parseUnsigned(server.arg("sound").c_str(), sound) ||
+                (sound != 0 && sound != 1 && sound != 4)) {
+                server.send(400, "text/plain; charset=utf-8", "Неизвестный звук"); return;
+            }
+            const bool ok = bender_ai_event(BenderEvent(uint8_t(BenderEvent::Raspberry) + sound), -1);
+            server.send(ok ? 200 : 409, "text/plain; charset=utf-8",
+                ok ? "Воспроизвожу" : "Бендер занят. Поставь музыку на паузу и дождись конца разговора.");
+        });
         server.on("/character/preview", HTTP_GET, handleCharacterPreview);
         server.on("/debug/model", HTTP_GET, handleDebugModel);
+        server.on("/settings/asr", HTTP_POST, handleAsrBackend);
         server.on("/debug/model", HTTP_POST, handleDebugModel);
         server.on("/live/status", HTTP_GET, handleLiveStatus);
+        server.on("/child/play", HTTP_POST, [] {
+            uint16_t game=0;
+            if (!server.hasArg("game") || !BenderBehavior::parseUnsigned(server.arg("game").c_str(),game) || game>3) {
+                server.send(400,"text/plain; charset=utf-8","Неизвестная игра"); return;
+            }
+            if (!game) {
+                bender_ai_child_stop();
+                server.send(200,"text/plain; charset=utf-8","Останавливаю игру."); return;
+            }
+            const bool ok=bender_ai_child_start(uint8_t(game));
+            server.send(ok?200:409,"text/plain; charset=utf-8",ok?
+                "Играем с Мишей! Нажатие энкодера останавливает игру.":
+                "Бендер занят. Поставь музыку на паузу, заверши AirPlay и разговор. Громкость должна быть выше нуля.");
+        });
+        server.on("/child/status", HTTP_GET, [] {
+            server.sendHeader("Cache-Control","no-store");
+            server.send(200,"application/json",String("{\"game\":")+String(bender_ai_child_game())+"}");
+        });
+        server.on("/display/test", HTTP_POST, [] {
+            const String target = server.arg("target");
+            const uint8_t mask = target == "mouth" ? 1 : target == "eyes" ? 2 : target == "both" ? 3 : 0;
+            web_send_close_connection();
+            if (!mask) { server.send(400, "text/plain", "target: mouth, eyes, both"); return; }
+            wifi_touch_activity();
+            matrix_request_test(mask);
+            server.send(202, "application/json", "{\"test_ms\":5000}");
+        });
         server.on("/reminders", HTTP_GET, handleReminders);
         server.on("/reminders", HTTP_POST, handleReminders);
         const char* recordHeaders[] = {"X-Bender-Record"};

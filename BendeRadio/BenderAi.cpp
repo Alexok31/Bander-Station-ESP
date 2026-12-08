@@ -1,4 +1,5 @@
 #include "BenderAi.h"
+#include "EnvironmentSensor.h"
 
 #include <ArduinoJson.h>
 #include <ArduinoWebsockets.h>
@@ -18,10 +19,16 @@
 #include "core0.h"
 #include "pcm_analyzer.h"
 #include "EventReplyAudio.h"
+#include "HabitAudio.h"
+#include "ChildAudio.h"
+#include "ChildGame.h"
+#include "pong.h"
 #include "Pcm16.h"
 #include "WakeRuntime.h"
 #include "WakeVoice.h"
 #include "PlaybackCompletion.h"
+#include "AudioWriteBudget.h"
+#include "LoopTrace.h"
 #include "Reminders.h"
 #include "secrets.h"
 
@@ -221,11 +228,26 @@ static uint32_t s_ai_last_live_ms = 0;
 static std::atomic<bool> s_mic_on{false};
 static StaticSemaphore_t s_mic_mutex_storage;
 static SemaphoreHandle_t s_mic_mutex = nullptr;
+// A lifecycle caller must get a turn between continuous reads. On core1 the
+// priority-5 wsTask can otherwise reacquire the mutex before the priority-1
+// Arduino loop wakes up, starving end() while it also holds the audio mutex.
+static std::atomic<unsigned> s_mic_lifecycle_waiters{0};
 // Serialize reads with begin/end across PTT, sleep and diagnostic listening.
 // A dedicated mic lock never blocks the AirPlay playback lock for a read.
 struct MicGuard {
     MicGuard() { if (s_mic_mutex) xSemaphoreTakeRecursive(s_mic_mutex, portMAX_DELAY); }
     ~MicGuard() { if (s_mic_mutex) xSemaphoreGiveRecursive(s_mic_mutex); }
+};
+struct MicLifecycleIntent {
+    MicLifecycleIntent() { s_mic_lifecycle_waiters.fetch_add(1); }
+    ~MicLifecycleIntent() { s_mic_lifecycle_waiters.fetch_sub(1); }
+};
+struct MicLifecycleGuard {
+    // Construction announces intent BEFORE waiting; reverse destruction
+    // unlocks the microphone BEFORE allowing new reads. A count permits
+    // nested initMic -> micDump and concurrent lifecycle callers safely.
+    MicLifecycleIntent intent;
+    MicGuard lock;
 };
 static volatile bool hangupPending = false;
 static volatile bool sessionArmed = false;
@@ -256,6 +278,12 @@ static char s_preview_question[BenderCharacter::questionMaxBytes + 1] = {};
 static portMUX_TYPE s_preview_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool s_event_reply = false;
 static std::atomic<bool> s_local_event_active{false};
+static std::atomic<bool> s_habit_active{false};
+static std::atomic<uint8_t> s_child_game{0};
+static std::atomic<bool> s_child_stop{false};
+static std::atomic<BenderFaceState> s_child_face{BenderFaceState::Idle};
+static ChildGame::Sequence s_child_sequence; // main loop only
+static bool s_child_stopping = false;
 static uint32_t s_local_event_started = 0;
 static volatile bool s_drop_event_reply = false;
 static volatile bool s_need_mic_clear = false;
@@ -283,6 +311,8 @@ static int32_t micSmoothPk = 0;
 
 static volatile bool s_owns_spk = false;
 static std::atomic<bool> s_pcm_in_flight{false};
+static std::atomic<bool> s_output_fault{false};
+static constexpr uint32_t MIC_READ_TIMEOUT_MS = 50;
 static volatile bool s_taking = false;
 static bool s_spk_stereo = true;
 static uint16_t s_take_n = 0;
@@ -355,6 +385,7 @@ static void ampMuteHw(bool mute) {
 static int pcmScaleFromRadioVol() {
     const int vmax = RadioConfig::ampVolumeUiMax;
     int v = (int)radioState.vol;
+    if (s_child_game.load() && v > 8) v = 8;
     if (v < 0) {
         v = 0;
     }
@@ -368,34 +399,22 @@ static int pcmScaleFromRadioVol() {
     return (v * v * 256) / (vmax * vmax);
 }
 
-static void i2sWriteAll(const uint8_t* p, size_t n) {
-    size_t off = 0;
-    uint8_t spins = 0;
-    while (off < n) {
-        // Пишемо в канал Audio, без I2SClass begin/end — той після 3–4 фраз вбиває I2S0.
-        size_t w = audio.i2sWriteRaw(p + off, n - off, 80);
-        if (!w) {
-            if (++spins > 80) {
-                break;
-            }
-            delay(1);
-            continue;
-        }
-        spins = 0;
-        off += w;
-    }
+static bool i2sWriteAll(const uint8_t* p, size_t n, uint32_t budgetMs = 80u) {
+    return AudioWriteBudget::writeAll(p, n, budgetMs,
+        [](const uint8_t* data, size_t bytes, uint32_t timeout) {
+            return audio.i2sWriteRaw(data, bytes, timeout);
+        }, [] { return millis(); }, [] { delay(1); });
 }
 
-static void i2sOutMono(const uint8_t* buf, size_t n) {
+static bool i2sOutMono(const uint8_t* buf, size_t n) {
     if (!s_spk_stereo) {
-        i2sWriteAll(buf, n);
-        return;
+        return i2sWriteAll(buf, n);
     }
     static uint8_t stereo[CHUNK_BYTES * 2];
     const size_t ns = n / 2;
     const size_t outn = ns * 4;
     if (outn > sizeof(stereo) || ns == 0) {
-        return;
+        return false;
     }
     const int16_t* m = (const int16_t*)buf;
     int16_t* st = (int16_t*)stereo;
@@ -403,20 +422,24 @@ static void i2sOutMono(const uint8_t* buf, size_t n) {
         st[2 * i] = m[i];
         st[2 * i + 1] = m[i];
     }
-    i2sWriteAll(stereo, outn);
+    return i2sWriteAll(stereo, outn);
 }
 
-static void i2sWriteSilenceChunks(uint8_t n) {
+static bool i2sWriteSilenceChunks(uint8_t n) {
     static uint8_t stereo[CHUNK_BYTES * 2];
     memset(stereo, 0, sizeof(stereo));
+    const uint32_t started = millis();
     for (uint8_t i = 0; i < n; i++) {
-        i2sWriteAll(stereo, sizeof(stereo));
+        const uint32_t elapsed = uint32_t(millis() - started);
+        if (elapsed >= 250u ||
+            !i2sWriteAll(stereo, sizeof(stereo), minOfU32(80u, 250u - elapsed))) return false;
     }
+    return true;
 }
 
 static void spkWrite(uint8_t* buf, size_t n, bool from_pcm) {
     AirPlayAudioGuard guard;
-    if (!s_owns_spk) return;
+    if (!s_owns_spk || s_output_fault.load()) return;
     const int vol = pcmScaleFromRadioVol();
     if (n >= 2 && vol != 256) {
         int16_t* s = (int16_t*)buf;
@@ -435,7 +458,11 @@ static void spkWrite(uint8_t* buf, size_t n, bool from_pcm) {
         pcm_analyzer_on_bender_pcm16((const int16_t*)buf, (uint16_t)(n / 2));
     }
     ampMuteHw(false);
-    i2sOutMono(buf, n);
+    if (!i2sOutMono(buf, n)) {
+        s_output_fault.store(true);
+        ampMuteHw(true);
+        return;
+    }
     if (from_pcm && n >= 2) s_tts_out_ms = millis();
 }
 
@@ -447,6 +474,7 @@ static void spkWriteSilence() {
 }
 
 static bool takeSpeaker() {
+    LoopTrace trace("audio", "take_speaker");
     AirPlayAudioGuard guard;
     if (s_owns_spk) {
         return true;
@@ -471,6 +499,7 @@ static bool takeSpeaker() {
     s_spk_stereo = true;
     ampMuteHw(true);
     s_owns_spk = true;
+    s_need_speaker = false; // PCM may have requested it during the I2S setup delays.
     s_taking = false;
     s_take_n++;
     ALOG("[AI] I2S0 PCM 24k Audio n=%u heap=%u\n", (unsigned)s_take_n, (unsigned)ESP.getFreeHeap());
@@ -478,6 +507,7 @@ static bool takeSpeaker() {
 }
 
 static void releaseSpeakerFromLoop() {
+    LoopTrace trace("audio", "release_speaker");
     AirPlayAudioGuard guard;
     if (!s_owns_spk && !s_taking) {
         return;
@@ -509,6 +539,8 @@ static void noteProgress() {
 static uint32_t s_sock_wait_ms;
 
 static void forceRecover(const char* why, bool show_error = false, bool keep_queued_preview = false) {
+    if (s_child_game.load()) s_child_stop.store(true);
+    s_habit_active.store(false);
     const bool localEvent = s_local_event_active.exchange(false);
     s_reminder_playback_ms.store(0);
     if (s_reminder_inflight.exchange(0)) s_reminder_retry_after.store(millis() + 5000u);
@@ -673,14 +705,21 @@ static void micDump() {
     MicGuard guard;
     static uint8_t dump[1024];
     for (int i = 0; i < 8; i++) {
-        i2sMic.readBytes((char*)dump, sizeof(dump));
+        if (i2sMic.readBytes((char*)dump, sizeof(dump)) != sizeof(dump)) break;
     }
 }
 
 static bool readMicChunk16(uint8_t* mic16, int32_t* chunkPeak, bool countStats,
                            WakeSample::MicFilter* sampleFilter = nullptr, bool diagnostic = false) {
+    if (s_mic_lifecycle_waiters.load()) {
+        // The reader has higher priority on the same core. Merely returning
+        // would spin during PTT; yield so the lifecycle caller can run.
+        vTaskDelay(1);
+        return false;
+    }
     MicGuard guard;
-    if (!s_mic_on || (diagnostic && (s_ai_awake || wantOnline || sampleActive()))) return false;
+    if (s_mic_lifecycle_waiters.load() || !s_mic_on ||
+        (diagnostic && (s_ai_awake || wantOnline || sampleActive()))) return false;
     alignas(int32_t) static uint8_t micRaw[CHUNK * 4];
     size_t need = g_mic32bit ? (CHUNK * 4) : CHUNK_BYTES;
     size_t got = i2sMic.readBytes((char*)micRaw, need);
@@ -762,6 +801,29 @@ static void wsSend(const JsonDocument& j) {
     String s;
     serializeJson(j, s);
     wsClient->send(s);
+}
+
+// wsTask only. Small state events; never send PCM/base64 to the console.
+// Level samples are limited to once per second by the capture loop.
+static void voiceDiagnostic(const char* event, const char* reason = nullptr) {
+    if (!providerIsLocal() || !wsReady || !sessionReady) return;
+    JsonDocument j;
+    j["type"] = "device.voice_diagnostic";
+    j["event"] = event;
+    if (reason) j["reason"] = reason;
+    j["uptime_ms"] = millis();
+    j["mode"] = s_wake_invocation ? "wake" : (s_wake_voice.load() ? "followup" : "ptt");
+    j["rms"] = unsigned(s_wake_endpoint.rms());
+    j["threshold"] = unsigned(s_wake_endpoint.threshold());
+    j["noise"] = unsigned(s_wake_endpoint.noise());
+    j["voiced_ms"] = s_wake_endpoint.voicedMs();
+    j["quiet_ms"] = s_wake_endpoint.quietMs();
+    j["elapsed_ms"] = s_wake_endpoint.elapsedMs();
+    j["window_ms"] = s_wake_no_speech_ms;
+    j["recorded_ms"] = recMs;
+    j["peak"] = recPeak;
+    j["heard"] = s_wake_endpoint.heardSpeech();
+    wsSend(j);
 }
 
 constexpr size_t APPEND_CHUNKS = 10;
@@ -879,14 +941,23 @@ static void pttStartCapture() {
     ALOG("[PTT] REC queued=%u ms\n", (unsigned)preN * 10);
 }
 
-static void appendReminderSnapshot(JsonDocument& message) {
+static void appendDeviceSnapshot(JsonDocument& message) {
     if (!providerIsLocal()) return;
+    const auto reading = EnvironmentSensor::reading();
+    JsonObject environment = message["environment"].to<JsonObject>();
+    environment["available"] = reading.available;
+    if (reading.available) {
+        environment["temperature_c"] = reading.temperatureC;
+        environment["humidity_pct"] = reading.humidityPct;
+        environment["age_ms"] = reading.ageMs;
+    }
     message["reminder_clock_ready"] = Reminders::clockReady();
     Reminders::Item planned[Reminders::capacity];
     const size_t count = Reminders::list(planned, Reminders::capacity);
     JsonArray entries = message["reminders"].to<JsonArray>();
     for (size_t i = 0; i < count; ++i) {
         JsonObject entry = entries.add<JsonObject>();
+        entry["id"] = planned[i].id;
         entry["text"] = planned[i].text;
         entry["daily"] = planned[i].daily;
         entry["today"] = planned[i].today;
@@ -908,6 +979,8 @@ static void tryPttCommit() {
         return;
     }
     const bool ok = (recMs >= PTT_MIN_MS) && (recPeak >= MIC_PEAK_MIN);
+    voiceDiagnostic(ok ? "commit" : "discard",
+                    ok ? nullptr : (recMs < PTT_MIN_MS ? "recording too short" : "recording too quiet"));
     convState = ST_WAIT_RESP;
     sessionArmed = false;
     pttHeld = false;
@@ -920,7 +993,8 @@ static void tryPttCommit() {
             r["current_station"] = (int)radioState.station;
             r["wake_invocation"] = s_wake_invocation;
             r["llm_model"] = BenderLlmModel::id(nvsLoadLlmModel());
-            appendReminderSnapshot(r);
+            r["asr_backend"] = nvsLoadParakeet() ? "parakeet" : "whisper";
+            appendDeviceSnapshot(r);
         }
         wsSend(r);
         waitingACK = false;
@@ -952,6 +1026,7 @@ static void onSessionReadyConv() {
 static void startPttRecording();
 
 static void cancelWakeVoice(const char* reason, bool error = false) {
+    voiceDiagnostic("cancel", reason);
     s_wake_followup = false;
     s_wake_voice.store(0);
     pttHeld = s_ptt_armed = false;
@@ -1104,6 +1179,7 @@ static void onMessage(websockets::WebsocketsMessage m) {
         if (providerIsLocal()) {
             s["current_station"] = (int)radioState.station;
             s["llm_model"] = BenderLlmModel::id(nvsLoadLlmModel());
+            s["asr_backend"] = nvsLoadParakeet() ? "parakeet" : "whisper";
             const auto character = nvsLoadCharacter();
             JsonObject traits = s["character"].to<JsonObject>();
             for (uint8_t i = 0; i < BenderCharacter::count; ++i)
@@ -1153,7 +1229,8 @@ static void onMessage(websockets::WebsocketsMessage m) {
                 r["current_station"] = (int)radioState.station;
                 r["wake_invocation"] = s_wake_invocation;
                 r["llm_model"] = BenderLlmModel::id(nvsLoadLlmModel());
-                appendReminderSnapshot(r);
+                r["asr_backend"] = nvsLoadParakeet() ? "parakeet" : "whisper";
+                appendDeviceSnapshot(r);
             }
             wsSend(r);
         }
@@ -1215,6 +1292,17 @@ static void onMessage(websockets::WebsocketsMessage m) {
             ALOGLN(F("[WakeVoice] goodbye — finish playback, no follow-up"));
             return;
         }
+        if (providerIsLocal() && !strcmp(name, "timer.cancel")) {
+            JsonArrayConst ids = j["args"]["ids"].as<JsonArrayConst>();
+            unsigned removed = 0;
+            if (ids.size() <= Reminders::capacity) {
+                for (JsonVariantConst id : ids) {
+                    if (id.is<uint32_t>() && Reminders::cancelTimer(id.as<uint32_t>())) ++removed;
+                }
+            }
+            ALOG("[Reminder] cancelled timers=%u\n", removed);
+            return;
+        }
         if (providerIsLocal() && !strcmp(name, "reminder.add")) {
             const int minutes = j["args"]["minutes"] | 0;
             const int seconds = j["args"]["seconds"] | 0;
@@ -1267,6 +1355,10 @@ static void speakerTask(void*) {
     uint32_t quietSince = 0;
     uint8_t starve = 0;
     for (;;) {
+        if (s_output_fault.load()) {
+            vTaskDelay(5 / portTICK_PERIOD_MS);
+            continue; // Main loop owns recovery; don't spin or discard more PCM.
+        }
         if (!s_owns_spk || s_taking) {
             primed = false;
             quietSince = 0;
@@ -1295,7 +1387,12 @@ static void speakerTask(void*) {
                 continue;
             }
             ampMuteHw(false);
-            i2sWriteSilenceChunks(16);
+            if (!i2sWriteSilenceChunks(16)) {
+                s_output_fault.store(true);
+                ampMuteHw(true);
+                vTaskDelay(1);
+                continue;
+            }
             primed = true;
             quietSince = 0;
         }
@@ -1445,7 +1542,7 @@ static void wsTask(void*) {
     uint32_t lastPing = millis();
     uint32_t backoff = 0;
     for (;;) {
-        if (s_local_event_active.load()) {
+        if (s_local_event_active.load() || s_child_game.load()) {
             // No socket activity or wake-word input while a flash clip is playing.
             WakeRuntime::listening(false);
             if (wakeMic) {
@@ -1473,8 +1570,10 @@ static void wsTask(void*) {
                 s_wake_invocation = false;
                 s_wake_since = millis();
                 s_wake_voice.store(1);
+                voiceDiagnostic("preparing");
                 ALOG("[WakeVoice] follow-up — preparing %us listening window\n",unsigned(WakeRuntime::followupSeconds()));
             } else if (!bender_ai_busy() && !s_giveback) {
+                voiceDiagnostic("closed", s_dialogue_ending.load() ? "conversation ended" : "follow-up disabled or unavailable");
                 s_wake_voice.store(0);
                 bender_ai_sleep();
                 ALOGLN(F("[WakeVoice] done — waiting for wake phrase"));
@@ -1486,7 +1585,7 @@ static void wsTask(void*) {
         if (!wakeListen && wakeMic) {
             WakeRuntime::listening(false);
             AirPlayAudioGuard guard;
-            { MicGuard micGuard; i2sMic.setTimeout(1000); }
+            { MicLifecycleGuard micGuard; i2sMic.setTimeout(MIC_READ_TIMEOUT_MS); }
             if (!s_ai_awake && !wantOnline && !sampleActive()) micSleep();
             wakeMic = false;
         }
@@ -1520,6 +1619,7 @@ static void wsTask(void*) {
                 if (!s_sample_cancel.load() && uint32_t(millis() - s_sample_queued_ms) < WakeSample::queueTimeoutMs)
                     micOk = initMic();
                 if (micOk) {
+                    MicLifecycleGuard micGuard;
                     i2sMic.setTimeout(100);
                 }
             }
@@ -1545,7 +1645,8 @@ static void wsTask(void*) {
             }
             {
                 AirPlayAudioGuard guard;
-                i2sMic.setTimeout(1000);
+                MicLifecycleGuard micGuard;
+                i2sMic.setTimeout(MIC_READ_TIMEOUT_MS);
                 micSleep(); // active flag prevents the other task from closing I2S meanwhile
                 preHead = preN = 0;
                 const auto result = s_sample_cancel.load() ? WakeSample::Idle :
@@ -1635,15 +1736,15 @@ static void wsTask(void*) {
                 if (!wakeMic || !s_mic_on) {
                     WakeRuntime::listening(false);
                     AirPlayAudioGuard guard;
-                    if (s_local_event_active.load() || s_ai_awake || wantOnline || sampleActive()) continue;
+                    if (s_local_event_active.load() || s_child_game.load() || s_ai_awake || wantOnline || sampleActive()) continue;
                     if (!initMic()) { WakeRuntime::micError(); continue; }
-                    { MicGuard micGuard; i2sMic.setTimeout(100); }
+                    { MicLifecycleGuard micGuard; i2sMic.setTimeout(100); }
                     wakeFilter = WakeSample::MicFilter{};
                     preN=preHead=0;
                     wakeWarmup = 0; wakeMic = true;
                 }
                 if (readMicChunk16(mic16, nullptr, false, &wakeFilter, true)) {
-                    if (s_local_event_active.load() || s_ai_awake || wantOnline || sampleActive() || !WakeRuntime::enabled()) continue;
+                    if (s_local_event_active.load() || s_child_game.load() || s_ai_awake || wantOnline || sampleActive() || !WakeRuntime::enabled()) continue;
                     if (wakeWarmup < WakeSample::rate * WakeSample::warmupMs / 1000) {
                         wakeWarmup += CHUNK;
                     } else {
@@ -1715,6 +1816,7 @@ static void wsTask(void*) {
         if (s_wake_voice.load() == 1 && sessionReady) {
             if (!WakeRuntime::voiceEnabled()) { cancelWakeVoice("disabled"); continue; }
             if(s_wake_recorded.load()) {
+                voiceDiagnostic("wake_buffered");
                 wsSendRaw("{\"type\":\"input_audio_buffer.clear\"}");
                 if(!flushRecording()) continue;
                 if(s_wake_voice.load()!=1 || convState!=ST_RECORDING) continue;
@@ -1726,8 +1828,8 @@ static void wsTask(void*) {
             s_wake_invocation=false;
             s_wake_no_speech_ms=s_wake_followup?uint32_t(WakeRuntime::followupSeconds())*1000u:6000u;
             if(!s_wake_no_speech_ms) {cancelWakeVoice("follow-up disabled");continue;}
-            s_wake_endpoint.reset(s_wake_no_speech_ms);
-            s_wake_warmup.store(75); // 250 ms settle, then 500 ms background calibration.
+            s_wake_endpoint.resetForFollowup(s_wake_no_speech_ms);
+            s_wake_warmup.store(25); // 250 ms speaker tail only; do not calibrate on the next question.
             preN = preHead = s_preN_at_arm = 0;
             resetRecStats();
             s_wake_since = millis();
@@ -1833,11 +1935,10 @@ static void wsTask(void*) {
                 if (keep_rec) {
                     if (s_wake_voice.load() == 2 && s_wake_warmup.load()) {
                         const auto remaining=s_wake_warmup.load();
-                        if(remaining<=50) s_wake_endpoint.observeBackground(reinterpret_cast<const int16_t*>(mic16),CHUNK);
                         if (remaining == 1) {
-                            s_wake_endpoint.finishCalibration();
                             resetRecStats();
                             s_wake_warmup.store(0);
+                            voiceDiagnostic("listening");
                             ALOG("[WakeVoice] listening ready noise=%u threshold=%u followup=%u — speak your question\n",
                                  unsigned(s_wake_endpoint.noise()),unsigned(s_wake_endpoint.threshold()),unsigned(s_wake_followup));
                         } else s_wake_warmup.store(remaining-1);
@@ -1846,9 +1947,12 @@ static void wsTask(void*) {
                     prePush(mic16);
                     recMs += 10;
                     if (s_wake_voice.load() == 2) {
+                        const bool hadSpeech = s_wake_endpoint.heardSpeech();
                         const auto endpoint = s_wake_endpoint.push(reinterpret_cast<const int16_t*>(mic16), CHUNK);
+                        if (!hadSpeech && s_wake_endpoint.heardSpeech()) voiceDiagnostic("speech_started");
                         if (!s_wake_endpoint.heardSpeech()) {preTrimIdle();recMs=uint32_t(preN)*10;}
                         if ((s_wake_endpoint.elapsedMs() % 1000u) == 0) {
+                            voiceDiagnostic("level");
                             ALOG("[WakeVoice] level rms=%u threshold=%u quiet=%ums voiced=%ums clips=%u/%u\n",
                                  unsigned(s_wake_endpoint.rms()), unsigned(s_wake_endpoint.threshold()),
                                  unsigned(s_wake_endpoint.quietMs()), unsigned(s_wake_endpoint.voicedMs()),
@@ -1859,6 +1963,7 @@ static void wsTask(void*) {
                             continue;
                         }
                         if (endpoint == WakeVoice::Finish) {
+                            voiceDiagnostic("speech_ended", s_wake_endpoint.quietMs() >= 400 ? "silence 400 ms" : "recording limit");
                             ALOG("[WakeVoice] question end voiced=%ums recorded=%ums\n",
                                  unsigned(s_wake_endpoint.voicedMs()), unsigned(recMs));
                             pttHeld = false;
@@ -1936,7 +2041,9 @@ static void wsTask(void*) {
 }
 
 static void micSleep() {
-    MicGuard guard;
+    LoopTrace trace("audio", "mic_sleep");
+    MicLifecycleGuard guard;
+    trace.step("mic_sleep_driver");
     WakeRuntime::listening(false);
     if (!s_mic_on) {
         return;
@@ -1947,7 +2054,9 @@ static void micSleep() {
 }
 
 static bool initMic() {
-    MicGuard guard;
+    LoopTrace trace("audio", "mic_init");
+    MicLifecycleGuard guard;
+    trace.step("mic_init_driver");
     if (s_mic_on) {
         return true;
     }
@@ -1960,6 +2069,7 @@ static bool initMic() {
         i2sMic.setPins(RadioConfig::micBclkPin, RadioConfig::micWsPin, -1, RadioConfig::micDinPin);
         s_mic_port = true;
     }
+    i2sMic.setTimeout(MIC_READ_TIMEOUT_MS);
     if (i2sMic.begin(I2S_MODE_STD, RATE, (i2s_data_bit_width_t)32, I2S_SLOT_MODE_MONO,
                      I2S_STD_SLOT_LEFT)) {
         g_mic32bit = true;
@@ -1979,6 +2089,7 @@ static bool initMic() {
 }
 
 bool bender_ai_busy() {
+    if (s_child_game.load()) return true;
     if (s_local_event_active.load()) return true;
     if (s_wake_voice.load() == 1) return true;
     return sampleActive() || s_demo || s_ptt_armed || s_taking || s_owns_spk || convState != ST_IDLE || speaking || waitingACK || responsePending ||
@@ -2118,10 +2229,12 @@ uint8_t bender_ai_preview_status() {
 }
 
 bool bender_ai_event(BenderEvent event, int station) {
+    LoopTrace trace("ai", "life_event");
     AirPlayAudioGuard guard;
     if (bender_event_has_local_voice(event)) {
         // Local physical reactions never open a socket, even when Wi-Fi is absent.
-        if (!s_started || !ring || !s_event_voice_enabled.load() || bender_ai_busy() ||
+        const bool habit = bender_event_is_habit(event);
+        if (!s_started || !ring || (!habit && !s_event_voice_enabled.load()) || bender_ai_busy() ||
             s_ai_awake || wantOnline || wsReady || s_giveback || s_need_speaker ||
             s_preview_state.load() == 1 || s_wake_voice.load() || radioState.state ||
             radioState.vol <= 0 || strcmp(g_audio_source, "wifi") != 0 ||
@@ -2132,10 +2245,15 @@ bool bender_ai_event(BenderEvent event, int station) {
         const uint8_t count = charging ? EventReplyAudio::chargingCount : EventReplyAudio::shakeCount;
         uint8_t choice = esp_random() % count;
         if (choice == previous) choice = (choice + 1) % count;
-        const auto& clip = EventReplyAudio::clips[(charging ? 0 : EventReplyAudio::chargingCount) + choice];
+        EventReplyAudio::Clip clip = EventReplyAudio::clips[(charging ? 0 : EventReplyAudio::chargingCount) + choice];
+        if (habit) {
+            choice = uint8_t(event) - uint8_t(BenderEvent::Raspberry);
+            clip = {HabitAudio::clips[choice].data, HabitAudio::clips[choice].bytes};
+        }
         if (!clip.bytes || clip.bytes >= RING_BYTES || clip.bytes % 2) return false;
         s_local_event_started = millis();
         s_local_event_active.store(true);
+        s_habit_active.store(habit);
         s_event_reply = true;
         s_drop_event_reply = false;
         s_face_error_ms.store(0);
@@ -2145,6 +2263,7 @@ bool bender_ai_event(BenderEvent event, int station) {
             responsePending = speaking = false;
             s_event_reply = false;
             s_local_event_active.store(false);
+            s_habit_active.store(false);
             return false;
         }
         portENTER_CRITICAL(&mux);
@@ -2155,7 +2274,7 @@ bool bender_ai_event(BenderEvent event, int station) {
         pushPcmBytes(clip.data, clip.bytes);
         respPlaybackPending = true;
         responsePending = false;
-        previous = choice;
+        if (!habit) previous = choice;
         ALOG("[LifeAudio] local %s clip=%u bytes=%u\n", bender_event_name(event), unsigned(choice), unsigned(clip.bytes));
         return true;
     }
@@ -2175,6 +2294,8 @@ bool bender_ai_recording() {
     return convState == ST_RECORDING;
 }
 
+bool bender_ai_habit_playing() { return s_habit_active.load(); }
+
 bool bender_ai_owns_speaker() {
     return s_owns_spk || s_taking;
 }
@@ -2191,6 +2312,7 @@ bool bender_ai_tts_playing() {
 }
 
 BenderFaceState bender_ai_face_state() {
+    if (s_child_game.load()) return bender_ai_tts_playing() ? BenderFaceState::Speaking : s_child_face.load();
     if (s_sample_state.load() == WakeSample::Recording) return BenderFaceState::Listening;
     if (s_wake_recorded.load()) return BenderFaceState::Thinking;
     if (s_wake_voice.load() == 1 || (s_wake_voice.load() == 2 && s_wake_warmup.load()))
@@ -2202,13 +2324,15 @@ BenderFaceState bender_ai_face_state() {
         convState == ST_RECORDING,
         !pttHeld || s_need_commit,
         output_recent,
-        !s_event_reply && (convState == ST_WAIT_RESP || waitingACK || responsePending || s_need_speaker ||
+        !s_event_reply && (convState == ST_WAIT_RESP || waitingACK || responsePending ||
+            BenderPlayback::needsSpeaker(s_need_speaker, s_owns_spk, s_taking) ||
             (respPlaybackPending && rbUsed() > 0)),
     });
 }
 
 void bender_ai_wake() {
     AirPlayAudioGuard guard;
+    if (s_child_game.load()) return;
     if (sampleActive()) return;
     WakeRuntime::listening(false);
     s_ai_awake = true;
@@ -2247,6 +2371,8 @@ uint8_t bender_ai_wake_voice_state() {
 }
 
 void bender_ai_ptt_arm() {
+    LoopTrace trace("ai", "ptt_arm");
+    if (s_child_game.load()) { bender_ai_child_stop(); return; }
     if (s_wake_voice.load()) return;
     AirPlayAudioGuard guard;
     if (radioState.state || !airplay_allows_ai()) return;
@@ -2294,6 +2420,8 @@ void bender_ai_yield_radio() {
 }
 
 void bender_ai_ptt_down() {
+    if (s_child_game.load()) { bender_ai_child_stop(); return; }
+    LoopTrace trace("ai", "ptt_down");
     if (s_wake_voice.load()) return;
     if (radioState.state || !airplay_allows_ai()) return;
     if (sampleActive()) { s_sample_cancel.store(true); return; }
@@ -2376,14 +2504,106 @@ static BenderPlayback::State playbackState() {
     portENTER_CRITICAL(&mux);
     const BenderPlayback::State state{
         s_owns_spk, s_taking, convState == ST_IDLE && !pttHeld && !s_ptt_armed && s_wake_voice.load()!=1,
-        speaking, responsePending || waitingACK || s_need_speaker,
+        speaking, responsePending || waitingACK ||
+            BenderPlayback::needsSpeaker(s_need_speaker, s_owns_spk, s_taking),
         bool(s_demo == 1 || s_demo == 2 || s_dbg_play), s_pcm_in_flight.load(), rbUsed(),
         millis(), s_last_pcm_ms, s_tts_out_ms};
     portEXIT_CRITICAL(&mux);
     return state;
 }
 
+uint8_t bender_ai_child_game() { return s_child_game.load(); }
+BenderFaceState bender_ai_child_face() { return s_child_face.load(); }
+void bender_ai_child_stop() { if (s_child_game.load()) s_child_stop.store(true); }
+
+bool bender_ai_child_start(uint8_t game) {
+    AirPlayAudioGuard guard;
+    if (!ChildGame::valid(game) || !s_started || !ring || bender_ai_busy() ||
+        s_ai_awake || wantOnline || wsReady || s_giveback || s_need_speaker ||
+        s_pending_event.load() || s_preview_state.load() == 1 || s_drop_event_reply ||
+        radioState.state || airplay_owns_speaker() || !airplay_allows_ai() ||
+        pong_active() || Reminders::hasDue() || radioState.vol <= 0 ||
+        strcmp(g_audio_source, "wifi") != 0) return false;
+    s_child_stop.store(false);
+    s_child_face.store(BenderFaceState::Pleased);
+    s_child_game.store(game); // publish after initialization; main loop owns the sequence
+    WakeRuntime::listening(false);
+    micSleep();
+    wifi_touch_activity();
+    return true;
+}
+
+static bool playChildClip(uint8_t index) {
+    if (index >= sizeof(ChildAudio::clips)/sizeof(ChildAudio::clips[0])) return false;
+    const auto clip = ChildAudio::clips[index];
+    const size_t bytes = clip.bytes * 6u; // 8k -> 24k PCM16, interpolated
+    if (!bytes || bytes >= RING_BYTES) return false;
+    auto* pcm = static_cast<int16_t*>(ps_malloc(bytes));
+    if (!pcm) return false;
+    for (size_t i=0; i<clip.bytes; ++i) {
+        const int32_t a=ChildAudio::decode[clip.data[i]];
+        const int32_t b=ChildAudio::decode[clip.data[i+1<clip.bytes?i+1:i]];
+        for (int j=0; j<3; ++j) pcm[i*3+j]=int16_t(a+(b-a)*j/3);
+    }
+    s_local_event_started=millis();
+    s_local_event_active.store(true);
+    s_event_reply=true;
+    s_drop_event_reply=false;
+    s_face_error_ms.store(0);
+    responsePending=speaking=true;
+    if (!takeSpeaker()) {
+        free(pcm);
+        forceRecover("child speaker unavailable");
+        return false;
+    }
+    portENTER_CRITICAL(&mux);
+    head=tail=0;
+    portEXIT_CRITICAL(&mux);
+    waitingACK=false;
+    convState=ST_IDLE;
+    pushPcmBytes(reinterpret_cast<const uint8_t*>(pcm),bytes);
+    free(pcm);
+    respPlaybackPending=true;
+    responsePending=false;
+    ALOG("[Child] clip=%u\n",unsigned(index));
+    return true;
+}
+
+static void tickChildGame() {
+    const uint8_t game=s_child_game.load();
+    if (!game) return;
+    AirPlayAudioGuard guard;
+    if (!s_child_sequence.game && !s_child_stopping) s_child_sequence.start(game,millis());
+    if (s_child_stop.exchange(false) || s_child_sequence.expired(millis()) ||
+        radioState.state || airplay_playing() || strcmp(g_audio_source,"wifi") != 0) {
+        if (!s_child_stopping) forceRecover("child stopped");
+        s_child_stopping=true;
+    }
+    const bool playing=s_local_event_active.load() || s_owns_spk || s_taking || s_giveback;
+    if (s_child_stopping) {
+        if (!playing) {
+            s_child_sequence={}; s_child_stopping=false;
+            s_child_stop.store(false); s_child_face.store(BenderFaceState::Idle);
+            s_child_game.store(0);
+            ALOGLN(F("[Child] finished"));
+        }
+        return;
+    }
+    const int clip=s_child_sequence.next(millis(),playing);
+    s_child_face.store(s_child_sequence.face());
+    if (!s_child_sequence.game) { s_child_stopping=true; return; }
+    if (clip >= 0 && !playChildClip(uint8_t(clip))) s_child_stop.store(true);
+}
+
 void bender_ai_tick() {
+    tickChildGame();
+    if (s_output_fault.exchange(false)) {
+        forceRecover("I2S output stalled", true);
+        s_ws_close_requested.store(true);
+    }
+    // A late PCM producer must not leave a fulfilled request blocking idle or
+    // the follow-up window. Only the main loop releases speaker ownership.
+    if (s_owns_spk && !s_taking) s_need_speaker = false;
     if (s_local_event_active.load() && uint32_t(millis() - s_local_event_started) > 12000u)
         forceRecover("local event playback timeout");
     if (providerIsLocal() && s_started && Reminders::hasDue() &&
@@ -2462,6 +2682,7 @@ void bender_ai_tick() {
         const bool had_cmd = applyVoiceCmdState();
         releaseSpeakerFromLoop();
         if (s_local_event_active.exchange(false)) {
+            s_habit_active.store(false);
             s_event_reply = false;
             s_drop_event_reply = false;
             ALOGLN(F("[LifeAudio] finished — speaker released"));

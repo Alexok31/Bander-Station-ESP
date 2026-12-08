@@ -92,7 +92,7 @@ static String wsUrl() {
 }
 
 /*────────── Bender pins ──────────*/
-constexpr uint8_t SPK_BCLK = 44;
+constexpr uint8_t SPK_BCLK = 42;
 constexpr uint8_t SPK_LRC = 2;
 constexpr uint8_t SPK_DOUT = 21;
 constexpr uint8_t AMP_MUTE = 41;  // HIGH = muted (idle)

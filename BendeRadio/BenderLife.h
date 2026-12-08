@@ -3,11 +3,16 @@
 #include "BenderFace.h"
 
 enum class BenderEvent : uint8_t {
-    None, BatteryLow, Charging, NetworkLost, NetworkBack, FavoriteStation, Shake, Carried, SetDown
+    None, BatteryLow, Charging, NetworkLost, NetworkBack, FavoriteStation, Shake, Carried, SetDown,
+    Raspberry, Whistle, Yawn, Hum, Catchphrase
 };
 
+constexpr bool bender_event_is_habit(BenderEvent event) {
+    return event >= BenderEvent::Raspberry && event <= BenderEvent::Catchphrase;
+}
+
 constexpr bool bender_event_has_local_voice(BenderEvent event) {
-    return event == BenderEvent::Shake || event == BenderEvent::Charging;
+    return event == BenderEvent::Shake || event == BenderEvent::Charging || bender_event_is_habit(event);
 }
 
 constexpr bool bender_event_radio_allows_voice(BenderEvent event, bool radioOn) {
@@ -60,6 +65,11 @@ inline const char* bender_event_name(BenderEvent e) {
         case BenderEvent::Shake: return "shake";
         case BenderEvent::Carried: return "carried";
         case BenderEvent::SetDown: return "set_down";
+        case BenderEvent::Raspberry: return "raspberry";
+        case BenderEvent::Whistle: return "whistle";
+        case BenderEvent::Yawn: return "yawn";
+        case BenderEvent::Hum: return "hum";
+        case BenderEvent::Catchphrase: return "catchphrase";
         default: return "";
     }
 }

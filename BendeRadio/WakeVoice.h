@@ -28,6 +28,14 @@ class Endpoint {
 public:
     static float level(const int16_t* pcm,size_t count) { return acRms(pcm,count); }
     void reset(uint32_t noSpeechMs=6000) { *this=Endpoint{};noSpeechMs_=noSpeechMs; }
+    // Between turns the room has not changed. Calibrating again on the user's
+    // immediate question would discard it and mistake speech for background.
+    void resetForFollowup(uint32_t noSpeechMs) {
+        const float previousNoise = noise_;
+        reset(noSpeechMs);
+        noise_ = previousNoise;
+        threshold_ = std::max(500.f, noise_*2.5f);
+    }
     // Same PCM path/gain as the question, speaker muted, before the ready cue.
     // Lower quartile rejects brief bumps/early speech during calibration.
     void observeBackground(const int16_t* pcm,size_t count) {

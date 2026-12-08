@@ -7,6 +7,38 @@
 
 static constexpr char kNs[] = "bende";
 
+uint8_t nvsLoadEyeLife() {
+    Preferences p;
+    if (!p.begin(kNs, true)) return 3;
+    const uint8_t options = p.getUChar("eye_life", 3);
+    p.end();
+    return options <= 3 ? options : 3;
+}
+bool nvsSaveEyeLife(uint8_t options) {
+    if (options > 3) return false;
+    Preferences p;
+    if (!p.begin(kNs, false)) return false;
+    const bool ok = p.putUChar("eye_life", options) == sizeof(uint8_t);
+    p.end();
+    return ok;
+}
+
+uint8_t nvsLoadHabitMode() {
+    Preferences p;
+    if (!p.begin(kNs, true)) return 1;
+    const uint8_t value = p.getUChar("habit_mode", 1);
+    p.end();
+    return value <= 2 ? value : 1;
+}
+bool nvsSaveHabitMode(uint8_t mode) {
+    if (mode > 2) return false;
+    Preferences p;
+    if (!p.begin(kNs, false)) return false;
+    const bool ok = p.putUChar("habit_mode", mode) == sizeof(uint8_t);
+    p.end();
+    return ok;
+}
+
 bool nvsLoadTiltEyes() {
     Preferences p;
     if (!p.begin(kNs, true)) return true;
@@ -392,6 +424,22 @@ uint8_t nvsLoadLlmModel() {
     const uint8_t model = p.getUChar("llm_model", BenderLlmModel::Auto);
     p.end();
     return model <= BenderLlmModel::Luna ? model : BenderLlmModel::Auto;
+}
+
+bool nvsLoadParakeet() {
+    Preferences p;
+    if (!p.begin(kNs, true)) return false;
+    const bool enabled = p.getBool("asr_parakeet", false);
+    p.end();
+    return enabled;
+}
+
+bool nvsSaveParakeet(bool enabled) {
+    Preferences p;
+    if (!p.begin(kNs, false)) return false;
+    const bool ok = p.getBool("asr_parakeet", false) == enabled || p.putBool("asr_parakeet", enabled) == 1;
+    p.end();
+    return ok;
 }
 
 bool nvsSaveLlmModel(uint8_t model) {

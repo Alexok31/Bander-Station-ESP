@@ -3,7 +3,7 @@
 // Пины Bender V3 для примеров DAZI-AI (см. RadioConfig.h).
 // MAX98357A — та же шина I2S, что и интернет-радио.
 #define DAZI_I2S_DOUT 21
-#define DAZI_I2S_BCLK 44
+#define DAZI_I2S_BCLK 42
 #define DAZI_I2S_LRC 2
 
 // INMP441 — отдельная шина I2S (не 4/5/6: там энкодер).

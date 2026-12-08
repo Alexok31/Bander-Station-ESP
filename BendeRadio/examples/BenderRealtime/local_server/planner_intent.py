@@ -13,6 +13,15 @@ def candidate(text: str, pending: bool = False) -> bool:
     return bool(re.search(r"(?iu)напом|нагад|напомин|план|заплан|щодня|каждый день|таймер|timer", text))
 
 
+def direct_cancel(text: str) -> dict | None:
+    """Fast path for an explicit command only, never negations or questions."""
+    t = re.sub(r"[\s,.!?;:]+", " ", text.lower()).strip()
+    m = re.fullmatch(
+        r"(?:бендер[е]? )?(?:отмени|останови|выключи|убери|удали|скасуй|зупини|вимкни|прибери|видали) "
+        r"(?:(все|усі|всі) )?(?:таймер|таймеры|таймери)(?: пожалуйста| будь ласка)?", t)
+    return {"kind": "cancel", "scope": "all" if m and m[1] else "nearest", "text": ""} if m else None
+
+
 def parse(raw: str) -> dict | None:
     raw = raw.strip()
     if raw.startswith("```"):
@@ -30,6 +39,15 @@ def parse(raw: str) -> dict | None:
         return {"kind": "list", "scope": "today" if value.get("scope") == "today" else "all"}
     if kind == "incomplete":
         return {"kind": "incomplete"}
+    if kind == "cancel":
+        scope = value.get("scope")
+        task = value.get("text", "")
+        if scope not in ("nearest", "all", "named") or not isinstance(task, str):
+            return None
+        task = task.strip()
+        if len(task.encode("utf-8")) >= 160 or (scope == "named" and not task):
+            return None
+        return {"kind": "cancel", "scope": scope, "text": task}
     if kind not in ("relative", "daily"):
         return None
     task = value.get("text")
@@ -67,3 +85,28 @@ def command(intent: dict) -> tuple[str | None, dict, str]:
         hour, minute = intent["hour"], intent["minute"]
         return "reminder.daily.add", {"hour": hour, "minute": minute, "text": task}, f"Записав. Щодня о {hour:02d}:{minute:02d} нагадаю: {task}."
     raise ValueError("Only schedulable intents have a command")
+
+
+def cancel_command(intent: dict, reminders: list[dict] | None) -> tuple[str | None, dict, str]:
+    if reminders is None:
+        return None, {}, "Не бачу стану таймерів колонки. Не можу їх скасувати."
+    if any(isinstance(r, dict) and r.get("daily") is False and "id" not in r for r in reminders):
+        return None, {}, "Для скасування таймерів потрібно оновити прошивку колонки."
+    timers = [r for r in reminders if isinstance(r, dict) and r.get("daily") is False
+              and type(r.get("id")) is int and 0 < r["id"] <= 0xffffffff]
+    if not timers:
+        return None, {}, "Активних таймерів немає."
+    scope = intent["scope"]
+    if scope == "named":
+        def normalized(text):
+            return re.sub(r"[^\w]+", " ", str(text).casefold()).strip()
+        target = normalized(intent["text"])
+        timers = [r for r in timers if target and target in normalized(r.get("text", ""))]
+        if len(timers) != 1:
+            return None, {}, "Уточни, який таймер скасувати. Можеш сказати: скасуй найближчий таймер."
+    elif scope == "nearest":
+        timers = [min(timers, key=lambda r: (max(0, int(r.get("remaining_seconds", 0))), r["id"]))]
+    elif scope != "all":
+        return None, {}, "Уточни, який таймер скасувати."
+    return "timer.cancel", {"ids": [r["id"] for r in timers[:24]]}, (
+        "Усі таймери скасовано." if scope == "all" else "Таймер скасовано.")
